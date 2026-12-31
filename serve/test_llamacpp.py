@@ -527,7 +527,7 @@ class OnLlama(unittest.TestCase):
             self.engine.restart()
         self.assertIn("unknown model architecture", str(e.exception))
 
-    # -------------------------------------------------------------------------------- Settings > Engines
+    # -------------------------------------------------------------------------------- Settings > About and updates
     def test_picked_for_a_model_with_an_engine_of_its_own(self):
         """A config whose engine is another, with llama.cpp on: context, tuning and Reset change llama.cpp's part only."""
         p = self.tunable()

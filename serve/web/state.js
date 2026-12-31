@@ -19,6 +19,7 @@ export const S = {
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down, st}: an update in progress (st: the Windows app's download, GET /api/update's state)
   updateShow: null,         // the update card in the top right corner: "card", "pill" (folded by Later) or null
+  app: null,                // GET /api/app: Mantissa for Windows' window, this PC's system (server.js loadApp)
   restart: null,            // {why, name}: Mantissa starting again as this page asked (models.js watchRestart)
   reload: null,             // {to}: a context reload in progress (the composer waits)
   shared: {on: false, now: null},   // GET /settings: these settings as every API client's defaults

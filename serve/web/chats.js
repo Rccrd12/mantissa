@@ -4,7 +4,7 @@
 import {CARDS_NOTE} from "./cards-note.js";
 import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
-import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, here, store, uid} from "./lib.js";
+import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, esc, fmt, headers, here, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, tuningNow, webOn, zimOn} from "./server.js";
 import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
@@ -193,6 +193,8 @@ const forgetFiles = (c) => api("api/files/forget", {method: "POST", body: {chat:
 const leaving = new Set();           // deleted, their Undo still up: Clear takes them too
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (!await confirmDialog("Delete this chat?", `<p>“${esc(chatTitle(c))}” and its files on ${here("this machine", "your PC")} are deleted.</p>`, "Delete", true)) return;
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }   // (its turn came meanwhile)
   unwait(c);
   await unsave(c, false);
   const open = S.current === c;
@@ -1568,7 +1570,7 @@ export function addFiles(files) {
     r.readAsText(f);
   }
 }
-// a long text pasted in the box: a file card instead, so the box stays short (Settings › Appearance, on by default)
+// a long text pasted in the box: a file card instead, so the box stays short (Settings › Chat defaults, on by default)
 const PASTE_MIN = 4000;                          // characters: about a page and a half
 export const pasteAsFile = () => store.get("paste-file", true);
 export function setPasteAsFile(on) { store.set("paste-file", !!on); emit(); }

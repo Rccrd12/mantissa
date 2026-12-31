@@ -13,8 +13,8 @@ import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, presetOf, presetPatch,
         chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
-import {confirmPort, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
-        reloadWhenBack, speculationText,
+import {confirmPort, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
+        reloadWhenBack, runSetup, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
 import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {guardOn} from "./guard.js";
@@ -31,7 +31,6 @@ import {Help} from "./help.js";
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
-                             {id: "engines", label: "Engines", icon: "cpu"},
                              {id: "instr", label: "Global instructions", icon: "edit"},
                              {id: "tools", label: "Model tools", icon: "tool"}]},
   {label: "Connections", items: [{id: "connect", label: "Use in other apps", icon: "link"},
@@ -44,14 +43,13 @@ const GROUPS = [
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
 // defaults now), and the revamp's API pages (one page again: Use in other apps)
-const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
+const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage", engines: "about"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours text size font bigger smaller chat width wide narrow long paste pasted file notifications notify alert show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller chat width wide narrow show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
-        "unload idle free memory vram ram awake sleep standby",
-  engines: "engines llama.cpp llamacpp backend runtime version update dense models qwen4 moe inkling mistral",
+        "unload idle free memory vram ram awake sleep standby long paste pasted file notifications notify alert preview",
   instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
@@ -60,8 +58,9 @@ const FIND = {
          "offline library zim kiwix wikipedia",
   usage: "usage tokens read written cache speed tok/s answers chats days activity models reset",
   data: "data privacy clear delete chats browser",
-  help: "help troubleshooting problem slow speed crash memory out of memory load language chinese stutter lag bug report issue",
-  about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
+  help: "help troubleshooting log problem slow speed crash memory out of memory load language chinese stutter lag bug report issue",
+  about: "about version updates gpu cpu ram hardware setup again check folder engines llama.cpp llamacpp backend runtime dense models " +
+         "qwen4 moe inkling mistral",
 };
 const matches = (id, q) => {
   const text = `${PAGES[id].label} ${FIND[id]}`.toLowerCase();
@@ -96,7 +95,6 @@ function navState(id) {
   }
   if (id === "phone") return phoneState();
   if (id === "data") { const n = S.chats.length; return `${fmt(n)} chat${n === 1 ? "" : "s"}`; }
-  if (id === "engines") { const l = S.engines && S.engines.llama; return l && l.installed ? l.installed.shown : ""; }
   if (id === "about") return S.health.version ? `v${S.health.version}` : "";
   return "";
 }
@@ -105,7 +103,6 @@ function navState(id) {
 const INTRO = {
   general: () => "How Mantissa looks on this computer.",
   chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
-  engines: () => "What runs your models.",
   instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
   phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
@@ -114,7 +111,7 @@ const INTRO = {
   data: () => syncOn() ? `Your chats are in this browser and on ${here("this machine", "your PC")}, for your other devices.`
     : `Your chats stay in this browser. ${here("This machine", "Your PC")} keeps copies of their files, and each answer for a day.`,
   help: () => "Fixes for the usual problems, and how to tell us when none works.",
-  about: () => "Version, hardware and a report for when something breaks.",
+  about: () => "Mantissa's version, its engines and this PC.",
 };
 
 // an inset group of rows: a caption above it (and what the section says on its right), a note under it
@@ -201,14 +198,6 @@ function General() {
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
-    <${Group}>
-    <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
-      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//>
-    <${Row} icon="attach" label="Turn long pasted text into a file" sub=${isPhone() ? "Keeps the message box short." : `Keeps the message box short. ${MOD} Shift V pastes it as text.`}>
-      <${Switch} label="Turn long pasted text into a file" on=${pasteAsFile()} onChange=${setPasteAsFile}/><//><//>
-    ${canNotify() ? html`<${Group}>
-    <${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
-      <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//><//>` : null}
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>
@@ -405,6 +394,13 @@ function ChatDefaults({flash}) {
     ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
     <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Applies to answers, not to thinking.">
       <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
+    <${Group} cap="While you chat">
+    <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
+      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//>
+    <${Row} icon="attach" label="Turn long pasted text into a file" sub=${isPhone() ? "Keeps the message box short." : `Keeps the message box short. ${MOD} Shift V pastes it as text.`}>
+      <${Switch} label="Turn long pasted text into a file" on=${pasteAsFile()} onChange=${setPasteAsFile}/><//>
+    ${canNotify() ? html`<${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
+      <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//>` : null}<//>
     <${Group} cap="Long chats">
     <${Row} icon="compact" label="Compact by itself when the context is full" sub="Above 80%, the model continues from a summary of the chat.">
       <${Switch} label="Compact by itself when the context is full" on=${P.auto_compact !== false}
@@ -673,7 +669,7 @@ function Connect() {
     <${Row} label="API key" htmlFor="set-key" sub=${key ? "This server needs one. Kept in this browser only." : "Only if the server asks for one. Kept in this browser only."}>
       <input id="set-key" class="input input--key" type="password" autocomplete="off" placeholder="Not needed" value=${apikey}
         onInput=${(e) => { setKey(e.target.value); store.set("apikey", e.target.value.trim()); }}
-        onChange=${() => toast("success", "API key saved", "Kept in this browser only.")}/><//><//>
+        onChange=${(e) => (e.target.value.trim() ? toast("success", "API key saved", "Kept in this browser only.") : toast("info", "API key removed"))}/><//><//>
     <${Background}/>
     <${Group}><div class="set-block">
       <div class="tabs" role="tablist" aria-label="Examples">${Object.entries(examples).map(([id, [label]]) => html`
@@ -1088,16 +1084,6 @@ function ThisPC() {
   const [a, setA] = useState(null);
   useEffect(() => { api("api/app").then(setA, () => setA(null)); }, []);
   if (!a || !a.window || !(a.setup || a.folder)) return null;
-  const setup = async () => {
-    const ok = await confirmDialog("Set Mantissa up again?",
-      "<p>The model closes and the first-start setup opens here. Nothing downloads without asking.</p>" + (S.busy ? "<p>The current answer stops.</p>" : ""), "Set up again");
-    if (!ok) return;
-    try { await api("api/app/setup", {method: "POST", body: {}}); }
-    catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
-    S.hint = "The setup is starting…";
-    emit();
-    toast("info", "Setting Mantissa up again", "It opens here in a few seconds.", 10000);
-  };
   const folder = async () => {
     try { await api("api/app/folder", {method: "POST", body: {}}); }
     catch (e) { toast("error", "The folder did not open", e.message, 6000); }
@@ -1105,32 +1091,16 @@ function ThisPC() {
   return html`<${Group} cap="This PC">
     ${a.setup ? html`<${Row} icon="refresh" label="Set up again" cls="set-row--wrap"
       sub="Run the first-start setup again.">
-      <button type="button" class="btn btn--secondary btn--sm" onClick=${setup}>Set up again</button><//>` : null}
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${runSetup}>Set up again</button><//>` : null}
     ${a.folder ? html`<${Row} icon="folder" label="Mantissa's folder" cls="set-row--wrap" sub=${a.path}>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${folder}>Open folder</button><//>` : null}<//>`;
 }
-function About() {
-  const [log, setLog] = useState(null);
-  const copy = async () => {
-    try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Read it, then paste it into a GitHub issue."); }
-    catch (e) { toast("error", "No report", e.message, 5000); }
-  };
-  const show = async () => {
-    if (log != null) { setLog(null); return; }
-    try { setLog(await fetchReport()); } catch (e) { toast("error", "No report", e.message, 5000); }
-  };
-  return html`<${UpdateCard}/>
+const About = () => html`<${UpdateCard}/>
+    <${Engines}/>
     <${ThisPC}/>
-    <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>
-    <${Group}>
-    <${Row} icon="report" label="Troubleshooting" cls="set-row--wrap"
-      sub="Versions, hardware and log lines for a GitHub issue. Never the API key.">
-      <button type="button" class="btn btn--secondary btn--sm" onClick=${show}>${log != null ? "Hide" : "Show engine log"}</button>
-      <button type="button" class="btn btn--primary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button><//>
-    ${log != null ? html`<pre class="report">${log}</pre>` : null}<//>`;
-}
+    <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>`;
 
-// ------------------------------------------------------------------ Engines
+// ------------------------------------------------------------------ the engines, on About and updates
 const Running = () => html`<span class="pill pill--accent"><i class="status__dot"></i>In use</span>`;
 function LlamaCard({l}) {
   const st = l.state, busy = st && st.state === "updating", have = l.installed, to = l.latest;
@@ -1176,9 +1146,9 @@ function LlamaCard({l}) {
 function Engines() {
   const E = S.engines;
   useEffect(() => { loadEngines(); }, []);
-  if (!E) return html`<p class="set-note">Reading the engines…</p>`;
+  if (!E) return null;
   const l = E.llama;
-  return html`<${Group}>
+  return html`<${Group} cap="Engines">
     <${Row} icon="mantissa" label="Mantissa Engine" cls="set-row--wrap" sub="Qwen, Inkling, Mistral and other MoE models">
       ${E.mantissa.running ? html`<${Running}/>` : null}<span class="set-item__state num">v${E.mantissa.version}</span><//>
     <${Row} icon="box" label="llama.cpp" cls="set-row--wrap" sub=${l.unsupported ? `${l.unsupported}.`
@@ -1189,7 +1159,7 @@ function Engines() {
 }
 
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, chat: ChatDefaults, engines: Engines, instr: Instructions, connect: Connect, phone: Phone,
+const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
                 tools: Tools, usage: Usage, data: Data, help: Help, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
@@ -1240,7 +1210,7 @@ export function SettingsDialog() {
             return html`<button type="button" class="set-item" aria-current=${cur ? "page" : undefined} onClick=${() => pick(s.id)}>
               <span class="set-item__tile" aria-hidden="true"><${Icon} name=${s.icon} sm/></span><span class="set-item__label">${s.label}</span>
               ${s.id === "about" && newer ? html`<span class="set-item__new" title="A new version is available"><i></i>v${S.update.latest.version}</span>`
-                : s.id === "engines" && llama ? html`<span class="set-item__new" title="A new version of llama.cpp is available"><i></i>${llama.shown}</span>`
+                : s.id === "about" && llama ? html`<span class="set-item__new" title="A new version of llama.cpp is available"><i></i>llama.cpp</span>`
                 : state ? html`<span class="set-item__state num">${state}</span>` : null}
               <${Icon} name="chevron-right" sm cls="set-item__chev"/></button>`;
           })}</div>`)}

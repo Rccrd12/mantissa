@@ -4,7 +4,7 @@ import {isPhone} from "./lib.js";
 import {LEVELS, P, S, applyTheme, emit, savePrefs, setTheme, themeChoice} from "./state.js";
 import {canCompact, chatInstructions, compactChat, exportChat, focusInput, newChat, newFolder, pinChat, renameChat, setIncognito, setThinking,
         thinkingOf, updateCtxMeter} from "./chats.js";
-import {loadUpdate, zimReady} from "./server.js";
+import {loadApp, loadThinkBudget, loadUpdate, zimReady} from "./server.js";
 import {MS, loadModels, loadOrUnload, openModelSheet, tuneRunning} from "./models.js";
 import {canNotify} from "./notify.js";
 import {previewOpen, togglePreview} from "./preview.js";
@@ -13,16 +13,13 @@ import {setTurbo} from "./turbo.js";
 
 // [its name on the page, the page, its icon, other words that find it, when it is there, the heading it is under when the
 // page doesn't name it]
-const PAGES = {general: "Appearance", chat: "Chat defaults", engines: "Engines", instr: "Global instructions", tools: "Model tools", connect: "Use in other apps",
+const PAGES = {general: "Appearance", chat: "Chat defaults", instr: "Global instructions", tools: "Model tools", connect: "Use in other apps",
                phone: "Use on other devices", usage: "Usage", data: "Data and privacy", help: "Help", about: "About and updates"};
 const SETTINGS = [
   ["Theme", "general", "sun", "dark light colours look night"],
   ["Text size", "general", "type", "font bigger smaller large"],
   ["Chat width", "general", "width", "wide narrow answers column", () => !isPhone()],
   ["Show thinking as it's written", "general", "thinking", "reasoning"],
-  ["Open the Preview by itself", "general", "panel-right", "page html"],
-  ["Turn long pasted text into a file", "general", "attach", "paste clipboard attachment"],
-  ["Tell me when an answer is ready", "general", "bell", "notifications notify alert", () => canNotify()],
   ["Keyboard shortcuts", "general", "keyboard", "keys", () => !isPhone()],
   ["Context size", "chat", "layers", "tokens length memory max"],
   ["Free the memory when idle", "chat", "memory", "unload vram ram"],
@@ -33,10 +30,13 @@ const SETTINGS = [
   ["Temperature", "chat", "gauge", "sampling random"],
   ["Top-p", "chat", "gauge", "sampling"], ["Top-k", "chat", "gauge", "sampling"], ["Min-p", "chat", "gauge", "sampling"],
   ["Max tokens", "chat", "gauge", "length limit"], ["Seed", "chat", "gauge", "random repeat"],
-  ["Thinking budget", "chat", "thinking", "limit tokens"],
+  ["Thinking budget", "chat", "thinking", "limit tokens", () => !!(S.thinkBudget && S.thinkBudget.supported)],
   ["Repetition", "chat", "gauge", "penalty repeat frequency presence"],
   ["Block Chinese, Japanese and Korean characters", "chat", "chat", "language cjk", () => S.health.block_cjk],
   ["Compact by itself when the context is full", "chat", "compact", "summary long chats"],
+  ["Open the Preview by itself", "chat", "panel-right", "page html"],
+  ["Turn long pasted text into a file", "chat", "attach", "paste clipboard attachment"],
+  ["Tell me when an answer is ready", "chat", "bell", "notifications notify alert", () => canNotify()],
   ["Use these for other apps too", "chat", "swap", "share api"],
   ["Mantissa's instructions", "instr", "edit", "system prompt built-in"],
   ["Chat names", "instr", "chat", "titles automatic"],
@@ -46,11 +46,13 @@ const SETTINGS = [
   ["Offline library", "tools", "book", "zim kiwix wikipedia"],
   ["MCP servers", "tools", "tool", "tools connect", null, "Servers"],
   ["API key", "connect", "key", "openai anthropic apps"],
-  ["Keep running in the background", "connect", "moon", "close window tray"],
+  ["Keep running in the background", "connect", "moon", "close window tray", () => !!(S.app && S.app.window)],
   ["Protection", "phone", "lock", "pin password sign in"],
   ["Let your phone reach Mantissa", "phone", "wifi", "wi-fi network tailscale qr"],
   ["Same chats everywhere", "phone", "chat", "sync"],
   ["Clear chats and settings", "data", "trash", "delete reset"],
+  ["llama.cpp", "about", "box", "engine engines version update"],
+  ["Copy a report", "help", "report", "bug issue troubleshooting log"],
 ];
 // (the engine's own, on the Models page: which there are depends on the model)
 const ENGINE = [["Low memory", "memory", "ram"], ["VRAM kept free", "gpu", "memory reserve"], ["Experts in RAM", "memory", "cache"],
@@ -128,6 +130,9 @@ const settings = () => [
     run: () => { openModelSheet("engine"); show(label); }})),
   ...Object.entries(PAGES).map(([id, label]) => ({group: "Settings", key: `p-${id}`, icon: "settings", label, sub: "Settings", words: "", run: () => openSettings(id)})),
 ];
+
+// what only some PCs and models have, asked for when the search opens
+export const knowSettings = () => { loadApp(); if (!S.thinkBudget) loadThinkBudget(); };
 
 // every word typed must begin one of theirs.  named: found by their name, the settings then the actions; others: by the
 // words that go with them

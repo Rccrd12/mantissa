@@ -236,7 +236,8 @@
 .mdl-left:focus { outline: none; }
 
 /* a model's sheet: Overview, Engine, Storage (a dialog on a desktop, the whole screen on a phone) */
-.dialog.mdl-sheet { width: min(720px, 100%); max-height: min(780px, calc(100vh - 48px)); }
+/* (one height for every tab: the tabs stay where they are) */
+.dialog.mdl-sheet { width: min(720px, 100%); height: min(720px, calc(100vh - 48px)); max-height: none; }
 .mdl-sheet__head { gap: 12px; padding-left: 20px; }
 .mdl-sheet__head .model-logo { flex: none; border-radius: var(--st-r-md); background: var(--st-surface-2); }
 .mdl-sheet__name { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -245,10 +246,15 @@
 .mdl-sheet__tabs button:disabled { opacity: .45; }
 .mdl-sheet__body { flex: 1; min-height: 0; padding: 4px 24px 0; }
 .mdl-sheet__sec { display: flex; flex-direction: column; gap: 14px; padding: 18px 0 24px; }
-.mdl-sheet .mdl-edit { border-top: 0; }
+.mdl-sheet .mdl-edit { border-top: 0; min-height: 100%; }
+/* (the sheet's tabs over it are underlined; the settings' own are a row of buttons) */
+.mdl-sheet .mdl-edit .mdl-tabs { flex: none; align-self: flex-start; max-width: 100%; gap: 2px; margin-top: 12px; padding: 2px; border: 1px solid var(--mt-edge); border-radius: 10px; background: var(--st-inset); }
+.mdl-sheet .mdl-edit .mdl-tabs button { height: 30px; margin: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 8px; font-size: var(--st-fs-sm); }
+.mdl-sheet .mdl-edit .mdl-tabs button[aria-selected="true"] { background: var(--mt-ctl-bg-hover); border-color: var(--mt-ctl-bd-hover); }
+[data-theme="light"] .mdl-sheet .mdl-edit .mdl-tabs button[aria-selected="true"] { background: #fff; box-shadow: 0 1px 2px rgba(24, 24, 29, .1); }
 .mdl-sheet .mdl-edit__head { padding-top: 12px; }
 /* (the Engine tab's Save and Cancel stay in view while its fields scroll) */
-.mdl-sheet .mdl-edit__foot { position: sticky; bottom: 0; margin: 12px -24px 0; padding: 12px 24px 16px; background: var(--st-surface);
+.mdl-sheet .mdl-edit__foot { position: sticky; bottom: 0; margin: auto -24px 0; padding: 12px 24px 16px; background: var(--st-surface);
                              box-shadow: 0 -1px 0 var(--st-line); }
 .mdl-sheet .mdl-facts { margin: 0; }
 .mdl-mono-dd { font-family: var(--st-font-mono); font-size: var(--st-fs-xs); }
@@ -316,6 +322,12 @@
 /* ---------------------------------------------------------------- live tuning (Models > Tune for this PC): a card */
 .mdl-tune { flex: none; padding: 0; gap: 0; scroll-margin-top: 140px; border: 1px solid var(--st-line); overflow: hidden; font-variant-numeric: tabular-nums; }
 [data-theme="light"] .mdl-tune { border: 0; }          /* (a light card has its edge: monitor.css) */
+.mdl-tune--line { flex-direction: row; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 10px 14px; font-size: var(--st-fs-sm); }
+.mdl-tune--line > .st-icon { color: var(--st-ink-muted); }
+.mdl-tune__say { flex: 1 1 260px; min-width: 0; color: var(--st-ink-muted); }
+.mdl-tune__say b { margin-right: 6px; font-weight: 600; color: var(--st-ink); }
+.mdl-missing { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.mdl-missing > span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .mdl-tune__head { padding: 16px 18px 14px; }
 .mdl-tune__top { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
 .mdl-tune__titles { min-width: 0; flex: 1 1 260px; }

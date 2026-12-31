@@ -18,7 +18,7 @@
 .pick-row__btn:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; border-radius: var(--mt-r-card, 10px); }
 .pick-row.is-on { background: var(--st-accent-tint); }
 .pick-row.is-on .pick-row__btn:hover { background: transparent; }
-.pick-dot { width: 16px; height: 16px; flex: none; box-sizing: border-box; border-radius: 50%; border: 1.5px solid var(--st-line-strong); }
+.pick-dot { width: 16px; height: 16px; flex: none; box-sizing: border-box; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--st-ink-muted) 75%, var(--st-card)); }   /* (3:1 at least on both themes) */
 .pick-row__btn:hover .pick-dot { border-color: var(--st-ink-muted); }
 .pick-row.is-away .pick-dot { border-style: dashed; }
 .pick-row.is-on .pick-dot { border: 5px solid var(--st-accent); }

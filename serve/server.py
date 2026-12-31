@@ -2972,7 +2972,7 @@ class Service:
         self.app_quit = None                             # (main: the stop, for Mantissa.exe's POST /api/app/quit)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
-        self.llama_updates = llama_release.Updates()     # Settings > Engines: the same for llama.cpp
+        self.llama_updates = llama_release.Updates()     # Settings > About and updates: the same for llama.cpp
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -9384,7 +9384,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
             elif path == "/api/engines":
-                # Settings > Engines: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
+                # Settings > About and updates: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
                 if self._authorized():
                     self._json(200, svc.engines_info(force="force=1" in self.path))
             elif path == "/api/report":

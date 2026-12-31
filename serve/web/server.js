@@ -102,6 +102,24 @@ export const tuningNow = () => {
   return t && !t.auto ? t : null;
 };
 
+// whether this is Mantissa for Windows' window, and the PC's system: asked once
+export async function loadApp() {
+  if (S.app) return S.app;
+  try { S.app = await api("api/app"); emit(); } catch (e) { /* (not known: nothing that depends on it shows) */ }
+  return S.app;
+}
+// Mantissa for Windows' window: the first-start setup again (Settings > About, and a model with files missing)
+export async function runSetup() {
+  const ok = await confirmDialog("Set Mantissa up again?",
+    "<p>The model closes and the first-start setup opens here. Nothing downloads without asking.</p>" + (S.busy ? "<p>The current answer stops.</p>" : ""), "Set up again");
+  if (!ok) return;
+  try { await api("api/app/setup", {method: "POST", body: {}}); }
+  catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
+  S.hint = "The setup is starting…";
+  emit();
+  toast("info", "Setting Mantissa up again", "It opens here in a few seconds.", 10000);
+}
+
 // ------------------------------------------------------------------ Monitor figures that are computed (unit-tested)
 // The Speculation card: which drafters the engine runs with (the server's engine.speculation, empty: none) and how many of
 // the tokens they drafted the model kept - live while an answer is written (the engine's STAT draft_acc / draft_off, the
@@ -443,7 +461,7 @@ export async function loadUpdate(force = false) {
 }
 import {store} from "./lib.js";
 
-// Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
+// Settings > About and updates: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
 // hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update, or its first
 // install (picker.js), as it runs
 let enginesTimer = 0;
@@ -470,12 +488,12 @@ export function newerLlama() {
   const l = S.engines && S.engines.llama;
   return l && l.newer && l.latest && !(l.state && l.state.state === "updating") ? l.latest : null;
 }
-// a newer llama.cpp said once, in a corner note that opens Settings > Engines (its dot there stays)
+// a newer llama.cpp said once, in a corner note that opens Settings > About and updates (its dot there stays)
 export function announceEngines() {
   const v = newerLlama();
   if (!v || store.get("engine-told") === v.tag) return;
   store.set("engine-told", v.tag);
-  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "engines"; emit(); }});
+  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "about"; emit(); }});
 }
 export async function updateLlama() {
   try { await api("api/engines", {method: "POST", body: {}}); }

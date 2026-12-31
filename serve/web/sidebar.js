@@ -6,7 +6,7 @@ import {S, confirmDialog, covering, emit, toast} from "./state.js";
 import {newerLlama, tuneLeft} from "./server.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
-import {findCommands} from "./commands.js";
+import {findCommands, knowSettings} from "./commands.js";
 import {shownText} from "./choices-core.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
 
@@ -307,13 +307,13 @@ export function SearchDialog() {
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const box = useRef(null), input = useRef(null);
-  useEffect(() => { setTimeout(() => input.current && input.current.focus(), 0); }, []);
+  useEffect(() => { setTimeout(() => input.current && input.current.focus(), 0); knowSettings(); }, []);
   const ql = q.trim().toLowerCase();
   const chats = useMemo(() => (ql ? S.chats.filter((c) => chatTitle(c).toLowerCase().includes(ql) ||
     c.messages.some((m) => (m.text || "").toLowerCase().includes(ql))) : S.chats).slice(0, 50)
     .map((c) => ({group: "Chats", key: c.id, icon: c.pinned ? "pin" : c.folder ? "folder" : "chat", label: chatTitle(c), sub: snippet(c, ql),
                   run: () => openChat(c)})), [ql, S.chats.length]);
-  const {named, others} = useMemo(() => findCommands(ql), [ql]);
+  const {named, others} = useMemo(() => findCommands(ql), [ql, S.app, S.thinkBudget]);
   const found = [...named, ...chats, ...others];
   const close = () => { S.search = false; emit(); };
   const go = (x) => { close(); x.run(); };
