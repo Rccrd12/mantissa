@@ -10,7 +10,7 @@ import {llamaState, updateLlama} from "./server.js";
 import {Icon, ModelLogo, Seg, Switch} from "./ui.js";
 import {Mn} from "./monitor.js";
 import {MS, RowMenu, answering, busyWord, cancelPull, isTuning, loadModels, loadOrUnload, pullPct, pullText, pulling, shownOf,
-        startPull, watchRestart} from "./models.js";
+        addDrafter, startPull, watchRestart} from "./models.js";
 
 // ------------------------------------------------------------------ the models and their quants
 // The models set up here, one group a model: its configs (each a quant set up), Qwen4's quants downloaded here (loaded by
@@ -81,6 +81,11 @@ function itemsOf(g, C) {
     const m = it.m, clash = out.some((x) => x !== it && (x.m.key || x.m.quant) === (m.key || m.quant));
     Object.assign(it, madeBy(m.quant), {id: clash ? m.file : m.key || m.quant, ok: m.ok, why: m.missing, ...ownOf(m),
       engine: m.engine, llama: (m.engines || {}).llama || null, images: m.choices.images, parts: {...m.parts}, get: {}});
+    if (m.mtp && !it.draft.length) {                   // (its MTP layer is a file of its own: added to it)
+      Object.assign(it, {draft: ["mtp", "none"], now: {...it.now, draft: "none"}, add: m.key});
+      it.parts.mtp = m.mtp.gb * 1e9;
+      it.get.mtp = m.mtp.here ? 0 : it.parts.mtp;
+    }
     // (set up without its drafter or its image encoder: the setup can still download them)
     const c = m.written && m.ok && m.family !== "qwen" ? C.find((x) => x.family === m.family && x.key === m.key) : null;
     if (!c) continue;
@@ -186,12 +191,12 @@ async function loadPick(g, p) {
   toast("success", "Saved as the next model", `${name} starts the next time Mantissa starts.`, 8000);
   loadModels();
 }
-const getPick = (p) => startPull(p.it.c, {...(p.it.draft.length ? {draft: p.own === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})});
+const getPick = (p) => (p.it.add ? addDrafter(p.it.add) : startPull(p.it.c, {...(p.it.draft.length ? {draft: p.own === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})}));
 
 // the button's word, the line beside it (`said`: the Models page says it above its list), and what stops it now
 function actionOf(g, p) {
   const {it, need} = p, r = MS.restart, P = MS.cat && MS.cat.pull, run = !!(it.m && it.m.running), same = !Object.keys(p.set).length;
-  const mine = P && it.c && P.model === it.c.id && (pulling(P) || P.state === "error") ? P : null;
+  const mine = P && P.model === (it.c ? it.c.id : it.add) && (pulling(P) || P.state === "error") ? P : null;
   if (r) return {word: r.why === "switch" ? "Loading…" : "Load", off: true, said: true,
                  note: r.why === "switch" ? `${r.name}, a few minutes.` : "Mantissa is restarting."};
   if (!it.ok) return {word: "Load", off: true, warn: true, note: it.m ? `It can't start: ${it.why}.` : `${it.why[0].toUpperCase()}${it.why.slice(1)}.`};

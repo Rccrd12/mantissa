@@ -63,7 +63,8 @@ HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s
 # what the app says (CLAUDE.md, Writing the app's text: the consequence first, short)
 NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than the listed files."
 UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
-MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
+MOE_LIMITS = "Runs on the MoE engine, text only."
+MTP_WITH_IT = "Its MTP drafter downloads with it, {:.0f} GB."
 LISTED_NOTE = "One of the files Mantissa lists."
 LLAMA_LIMITS = "Runs on llama.cpp, text only."
 LLAMA_IMAGES = "Runs on llama.cpp and reads images."
@@ -211,6 +212,17 @@ def own_route(c: dict, shards: int = 1) -> dict:
             "problems": problems, "warnings": warnings, "notes": notes}
 
 
+def drafter_gb(c: dict, path: str | None) -> float:
+    """The GB of the MTP layer that the setup downloads with a model of the MoE engine whose GGUF has none (tools/moe_mtp.py);
+    0 when there is none to download, or it is beside the file on this PC."""
+    import moe_mtp
+    m = c.get("blocks_in")
+    if not m or m["mtp"] is not None or path and moe_mtp.beside(m, Path(path).parent):
+        return 0.0
+    form = moe_mtp.published(m)
+    return form["download_gb"] if form else 0.0
+
+
 def setup_module():
     """mantissa.py, for the files the setup lists (running already, or imported: nothing runs on import)."""
     main = sys.modules.get("__main__")
@@ -276,11 +288,14 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
     fam = r["family"]
     if fam == "llama" and images:
         r["notes"] = [LLAMA_IMAGES if n == LLAMA_LIMITS else n for n in r["notes"]]
+    draft = drafter_gb(c, path) if fam == "moe" and r["ok"] else 0.0
+    if draft:
+        r["notes"] = [*r["notes"], MTP_WITH_IT.format(draft)]
     return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
             "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path), "listed": listed[1] if listed else None,
             "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
             "repo": repo, "quant": quant, "path": path, "source": f"{repo}:{quant}" if repo else path,
-            "size_gb": gb, "files": len(files or {}) or 1, "experts_gib": c.get("experts_gib"),
+            "size_gb": gb, "drafter_gb": draft, "files": len(files or {}) or 1, "experts_gib": c.get("experts_gib"),
             "context_trained": c.get("context_trained"), "types": sorted(c.get("types") or {}),
             "gated": gated, "need_token": bool(gated and not hf_quant.token()),
             "problems": r["problems"], "warnings": w if r["ok"] else [], "notes": r["notes"] if r["ok"] else []}

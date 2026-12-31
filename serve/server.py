@@ -4689,7 +4689,11 @@ class Service:
             raise ValueError("Mantissa can't run it: " + "; ".join(v.get("problems") or ["no engine for it"]))
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
-        size = None if v.get("path") else v.get("size_gb")
+        picked = options.get("draft") if isinstance(options, dict) else None
+        size = (0 if v.get("path") else v.get("size_gb") or 0) + (0 if picked == "none" else v.get("drafter_gb") or 0) or None
+        if v["family"] == "moe" and picked == "mtp":     # (set up without it: its drafter alone)
+            size = next((m["gb"] for c in map(models.read, models.config_paths(self.models_root()))
+                         if mantissa_quants.config_key(c) == v["source"] and (m := models.mtp_to_get(c))), size)
         return self.pull_slot().start_add(v["source"], v["family"], cfg, size, options).snapshot()
 
     def delete_installed(self, name) -> dict:
@@ -9970,7 +9974,7 @@ def make_handler(svc: Service):
                         raise ValueError("This system has no file picker. Paste the path instead.")
                     out = {"path": pick_path.model(str(req.get("start") or ""))}
                 elif what == "add":
-                    out = {"pull": svc.add_model(req.get("source"))}
+                    out = {"pull": svc.add_model(req.get("source"), req.get("options"))}
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
             except (TypeError, ValueError, OSError) as e:

@@ -698,7 +698,7 @@ def added_model(v: dict, q: dict) -> dict:
         want = int(q.get("add_context") or contexts[0]["value"])
         context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
     local = bool(v.get("path"))
-    extra = float(same.get("extra_gb") or 0) if same else 0.0    # (what comes with it: a drafter, an image encoder)
+    extra = float((same or v).get("extra_gb" if same else "drafter_gb") or 0)   # (what comes with it: a drafter, an image encoder)
     size = float(v.get("size_gb") or 0) + (0 if local else extra)
     pc = q.get("pc") or {}
     short = pc and v.get("experts_gib") and pc_fit.warning(v["family"], float(v.get("size_gb") or 0), pc["ram_gib"], pc["vram_gb"], v["experts_gib"])

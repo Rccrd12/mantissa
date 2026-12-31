@@ -254,9 +254,10 @@ def check(repo: str, sha: str, first: str, opener=None, chunk: int = 1 << 20) ->
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
     it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),
     "named_types" (the n-gram table's, the head's and the token embedding's types), "engine", "experts_gib", "types",
-    "types_without_gpu_kernel", "unknown_types", "fetched_bytes"}."""
+    "types_without_gpu_kernel", "unknown_types", "fetched_bytes", "blocks_in" (moe_mtp.layers_of)}."""
+    import moe_mtp
     f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha, opener=opener or urlopen, chunk=chunk)
-    return verdict(GI.inspect(f0, files), fetched)
+    return {**verdict(GI.inspect(f0, files), fetched), "blocks_in": moe_mtp.layers_of(files)}
 
 
 def check_local(path) -> dict:
@@ -271,7 +272,8 @@ def check_local(path) -> dict:
         c = {"ok": False, "problems": [f"it is {what}, not a model"], "types": {},
              "architecture": f0.metadata.get("general.architecture"), "name": f0.metadata.get("general.name")}
     else:
-        c = verdict(GI.inspect(f0, files), 0)
+        import moe_mtp
+        c = {**verdict(GI.inspect(f0, files), 0), "blocks_in": moe_mtp.layers_of(files)}
     return {**c, "short": short, "not_a_model": what, "metadata": f0.metadata}
 
 

@@ -4329,7 +4329,7 @@ def any_option_args(a, ap) -> None:
 #   * another mixture-of-experts model the MoE engine composes (mantissa-gemma4: qwen3moe and deepseek2 checked against
 #     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
 #     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
-#     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
+#     own, mantissa-<model>-<quant>.json; text only, with the model's own MTP drafter where there is one (moe_mtp_step), not measured by Mantissa;
 #   * every other model llama.cpp runs (dense ones among them): the same set_up_moe, on llama.cpp's own release
 #     (tools/llamacpp.py: downloaded once into build-llama/), which reads the tokenizer and the template itself;
 #   * anything else: the setup stops, saying what is missing.
@@ -4525,6 +4525,39 @@ def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
     return {"mmproj": str(f)}
 
 
+def moe_mtp_step(a, d: Path, gguf: Path, old: dict) -> list:
+    """(Step 5, after the model) The drafter of a model the MoE engine runs, as its --mtp-nextn arguments: its GGUF's own MTP
+    layer (none: the engine takes it), or the GGUF of the layer alone that the config has, or that is beside the model, or
+    the checked download (tools/moe_mtp.py): with a model added now, or after a --drafting on - one set up without it finds
+    it on the Models page.  Switched off there: kept off."""
+    import moe_mtp
+    old_args = [str(x) for x in old.get("args") or []]
+    had = old_args[old_args.index("--mtp-nextn") + 1] if "--mtp-nextn" in old_args[:-1] else None
+    want = getattr(a, "drafting", None)
+    off = want == "off" or (want != "on" and had == "0")
+    m = moe_mtp.look(gguf)
+    if m is None or m["mtp"] is not None:
+        return ["--mtp-nextn", "0"] if off else []
+    f = next((Path(x) for x in (had, old.get("mtp_nextn_off")) if x not in (None, "0", "1") and Path(x).is_file()), None)
+    f = f or moe_mtp.beside(m, gguf.parent, d)
+    if f is None and not off and (want == "on" or not old) and (form := moe_mtp.published(m)):
+        f = d / next(iter(form["files"]))
+        if file_incomplete(form, f):
+            if moe_mtp.gone(form):
+                warn(f"{form['repo']} is not on Hugging Face any more: the model answers without its MTP drafter")
+                return []
+            if not offer_download(a, f"the MTP drafter ({form['download_gb']:.0f} GB)", d, [f], form, addon=True):
+                warn("the MTP drafter was not downloaded: the model answers without it (the Models page downloads it)")
+                return []
+    if f is None:
+        return []
+    if off:
+        old["mtp_nextn_off"] = str(f)                  # (kept, so Drafting can be switched on again)
+        return ["--mtp-nextn", "0"]
+    ok(f"drafter: {f.name}, on (the Models page turns it off)")
+    return ["--mtp-nextn", str(f)]
+
+
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Another mixture-of-experts model (--add-model, MOE_SOURCE): the PC (an NVIDIA GPU from the RTX 20 series, as Gemma
     4's engine), the context (up to what it was trained for) and the folder, the engine (build/mantissa-gemma4), the
@@ -4591,10 +4624,12 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         files = sorted(form["files"])
         shards = [d / n for n in files]
         if any(file_incomplete(form, s) for s in shards):
-            if not offer_download(a, f"{name} {v['quant']} ({form['download_gb']:.0f} GB)", d, shards, form):
+            more = 0 if old or getattr(a, "drafting", None) == "off" else float(v.get("drafter_gb") or 0)
+            if not offer_download(a, f"{name} {v['quant']} ({form['download_gb']:.0f} GB)", d, shards, form, extra_gb=more):
                 return None
         gguf = shards[0]
         ok(f"{name}: {sum(s.stat().st_size for s in shards) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    draft = [] if on_llama else moe_mtp_step(a, d, gguf, old)
     tok = d / "tokenizer"
     if not on_llama:
         step(6, "the tokenizer")                       # 6
@@ -4618,6 +4653,7 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     for f in () if on_llama else GEMMA4_KEPT_FLAGS:
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
+    args += draft
     sampling = moe_sampling(gguf, v["family"])
     notes = {k: inst[k] for k in ("tuned", "no_auto_tune")                       # (what its tuning found)
              if k in inst and inst.get("family") == v["family"]}
@@ -4634,6 +4670,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
                "sampling": sampling, "port": port}
         if vision:                                      # (Images switched off on the Models page stays off)
             cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
+    if draft == ["--mtp-nextn", "0"] and old.get("mtp_nextn_off"):
+        cfg["mtp_nextn_off"] = old["mtp_nextn_off"]
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]

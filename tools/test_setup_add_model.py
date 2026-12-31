@@ -25,6 +25,7 @@ import hf_quant  # noqa: E402
 import mantissa  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 import model_add as MA  # noqa: E402
+import moe_mtp  # noqa: E402,F401 - (before a test's own hf_quant)
 from serve import models as M  # noqa: E402
 from test_gguf_inspect import header  # noqa: E402
 from test_model_add import cut, dense, qwen3moe, whole  # noqa: E402
@@ -339,10 +340,11 @@ class SetUpMoE(unittest.TestCase):
     repo_files = ()
 
     def run_setup(self, v, **kw):
-        got = {"offers": [], "tok": []}
+        got = {"offers": [], "tok": [], "more": []}
         body = self.body
 
-        def offer(a, what, folder, files, m, addon=False):
+        def offer(a, what, folder, files, m, extra_gb=0, addon=False):
+            got["more"].append(extra_gb)
             got["offers"].append((folder, [f.name for f in files], m["repo"], m["revision"]))
             for f in files:
                 f.parent.mkdir(parents=True, exist_ok=True)
@@ -433,6 +435,65 @@ class SetUpMoE(unittest.TestCase):
         v["context_trained"] = 16384
         _, cfg, _ = self.run_setup(v)
         self.assertEqual(cfg["args"][2:4], ["--max-context", "16384"])
+
+    def mtp(self, f: Path, **changes) -> Path:
+        """The MTP layer of the test's model (three layers, 1,024 wide), a GGUF of its own."""
+        meta, _ = qwen3moe()
+        meta.update({"qwen3moe.block_count": 4, "qwen3moe.nextn_predict_layers": 1, **changes})
+        n = meta["qwen3moe.block_count"] - 1
+        return whole(f, meta, [("token_embd.weight", [1024, 1000], "Q8_0"), (f"blk.{n}.nextn.eh_proj.weight", [2048, 1024], "Q8_0"),
+                               (f"blk.{n}.attn_q.weight", [1024, 1024], "Q8_0")])
+
+    def test_the_mtp_layer_beside_a_model_without_one_drafts(self):
+        v = verdict("moe")
+        path, cfg, _ = self.run_setup(v)
+        self.assertNotIn("--mtp-nextn", cfg["args"])
+        now = M.describe(path, None)
+        self.assertEqual((now["choices"]["draft"], now["mtp"]), ([], None))         # (no layer known for it)
+        d = Path(cfg["args"][1]).parent
+        self.mtp(d / "mtp-other.gguf", **{"qwen3moe.embedding_length": 512})       # (another model's)
+        self.mtp(d / "mtp-longer.gguf", **{"qwen3moe.block_count": 9})
+        f = self.mtp(d / "mtp-Qwen3-30B-A3B-Q8_0.gguf")
+        cut(self.mtp(d / "a-mtp-Qwen3-30B-A3B-Q8_0.gguf"))                         # (a download that stopped)
+        self.assertEqual(M.describe(path, None)["mtp"], {"gb": f.stat().st_size / 1e9, "here": True})
+        path, cfg, got = self.run_setup(v)
+        self.assertEqual((cfg["args"][-2:], got["offers"]), (["--mtp-nextn", str(f)], []))
+        now = M.describe(path, None)
+        self.assertEqual((now["choices"]["draft"], now["settings"]["draft"], now["mtp"], now["parts"]["mtp"]),
+                         (["mtp", "none"], "mtp", None, f.stat().st_size))
+        # switched off on the Models page: a setup again keeps it off, and it can be switched on again
+        path.write_text(json.dumps(M.apply(cfg, {"draft": "none"})))
+        path, cfg, _ = self.run_setup(v)
+        self.assertEqual((cfg["args"][-2:], cfg["mtp_nextn_off"]), (["--mtp-nextn", "0"], str(f)))
+        self.assertEqual(M.apply(cfg, {"draft": "mtp"})["args"][-2:], ["--mtp-nextn", str(f)])
+        _, cfg, _ = self.run_setup(v, drafting="on")
+        self.assertEqual((cfg["args"][-2:], "mtp_nextn_off" in cfg), (["--mtp-nextn", str(f)], False))
+
+    FORM = {"about": "", "repo": "x/mtp", "revision": "cafe", "folder": "", "model": "Qwen3", "files": {"mtp-q.gguf": 9},
+            "sha256": {"mtp-q.gguf": "ab" * 32}, "download_gb": 2.0}
+
+    def test_a_checked_mtp_layer_comes_with_a_model_added_now(self):
+        with patch.object(moe_mtp, "published", return_value=self.FORM), patch.object(moe_mtp, "gone", return_value=False):
+            _, cfg, got = self.run_setup({**verdict("moe"), "drafter_gb": 2.0})
+        f = Path(cfg["args"][1]).parent / "mtp-q.gguf"
+        self.assertEqual((got["offers"][1:], got["more"]), ([(f.parent, [f.name], "x/mtp", "cafe")], [2.0, 0]))
+        self.assertEqual(cfg["args"][-2:], ["--mtp-nextn", str(f)])
+
+    def test_a_model_set_up_without_it_gets_it_when_asked(self):
+        with patch.object(moe_mtp, "published", return_value=self.FORM), patch.object(moe_mtp, "gone", return_value=False):
+            path, cfg, got = self.run_setup({**verdict("moe"), "drafter_gb": 2.0}, drafting="off")
+            self.assertEqual((len(got["offers"]), got["more"], "--mtp-nextn" in cfg["args"]), (1, [0], False))
+            _, cfg, got = self.run_setup(verdict("moe"))                            # (set up again: nothing more)
+            self.assertEqual((got["offers"], "--mtp-nextn" in cfg["args"]), ([], False))
+            self.assertEqual(M.describe(path, None)["mtp"], {"gb": 2.0, "here": False})
+            _, cfg, got = self.run_setup(verdict("moe"), drafting="on")
+        f = Path(cfg["args"][1]).parent / "mtp-q.gguf"
+        self.assertEqual((got["offers"], cfg["args"][-2:]), ([(f.parent, [f.name], "x/mtp", "cafe")], ["--mtp-nextn", str(f)]))
+
+    def test_a_layer_taken_off_hugging_face_does_not_stop_the_model(self):
+        with patch.object(moe_mtp, "published", return_value=self.FORM), patch.object(moe_mtp, "gone", return_value=True):
+            _, cfg, got = self.run_setup({**verdict("moe"), "drafter_gb": 2.0})
+        self.assertEqual((len(got["offers"]), "--mtp-nextn" in cfg["args"]), (1, False))
 
     def on_llama(self, v, **kw):
         import llamacpp
