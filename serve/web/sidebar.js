@@ -154,7 +154,7 @@ function ChatList() {
     setOver(null);
     if (at != null) { e.preventDefault(); moveToFolder(DRAG.chat, at || null); }
   };
-  return html`<div class="side__list" aria-label="Chats" onDragOver=${drag} onDrop=${drop}
+  return html`<div class="side__list" aria-label="Chats" onDragOver=${drag} onDrop=${drop} onDragEnd=${() => setOver(null)}
       onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOver(null); }}>
     ${pinned.length ? html`<div class="side__label">Pinned</div>${pinned.map((c) => html`<${ChatRow} key=${c.id} c=${c}/>`)}` : null}
     <div class="side__label side__label--row"><span>Folders</span>

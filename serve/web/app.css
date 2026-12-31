@@ -905,7 +905,7 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .head-cap--phone { height: 44px; min-width: 0; flex: 0 1 auto; }
 .head-cap--phone .head-cap__model { height: 36px; gap: 6px; padding-right: 5px; }
 .head-cap--phone .head-cap__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.head-cap--phone .meter { height: 36px; padding: 0 9px 0 6px; gap: 6px; }
+.head-cap--phone .meter { height: 36px; padding: 0 7px 0 4px; gap: 5px; }
 .head-cap--phone .head-cap__model > .st-icon { display: none; }   /* (its room to the name) */
 .head-cap--phone .meter small { display: none; }   /* (the ring says how full it is; the model menu has the size) */
 

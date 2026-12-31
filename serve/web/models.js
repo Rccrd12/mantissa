@@ -6,7 +6,7 @@
 // off the list, and with its downloaded files - ticked - the dialog naming them and the GB freed; the running one only
 // after a switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js";
+import {api, ctxfmt, esc, fmt, here, isPhone, modelName, nameOf as runningName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, covering, emit, openDialog, reloadHere, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {showView} from "./sidebar.js";
@@ -1524,7 +1524,7 @@ function TuneCard() {
   const dt = active && MS.tuneAt ? Math.max(0, (Date.now() - MS.tuneAt) / 1000) : 0;
   const elapsed = (t.elapsed_s || 0) + dt;
   const liveEta = t.eta_s != null ? Math.max(1, t.eta_s - dt) : null;
-  const shortModel = String(t.model || "model").split(" · ")[0];
+  const shortModel = runningName(S.health) || "the model";
   const stepTotal = t.step_count || (t.steps || []).length || 1;
   const nowCls = t.phase === "saving" ? " is-done" : t.phase === "failed" ? " is-err" : "";
   const nowTxt = t.phase === "cancelling" ? "Stopping safely…"
