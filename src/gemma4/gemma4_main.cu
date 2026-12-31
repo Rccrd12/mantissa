@@ -18,6 +18,7 @@
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "strata/moe/expert_lane.hpp"
 #include "strata/moe/group_launch.cuh"
+#include "strata/moe/layer_split.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
@@ -1708,20 +1709,17 @@ struct Engine {
     int cpu_max_t = 4;
     static constexpr int admit_per_layer = 2;
     // In a prompt's pass the experts missing from the cache that few of its tokens picked go to the CPU lane too, while the
-    // others are copied - the fewest tokens first, as long as the lane's estimated time stays under the copies' (a copy: an
-    // expert's bytes at the link's measured speed; the lane: its bytes read once, then lane_tok_s a byte for each of its
-    // tokens, measured).  Only those tokens' rows cross the link, lane_rows a layer at most.  A pass bigger than `chunk`,
-    // whose next layer is copied ahead, leaves that layer's least used experts out of the copies, as many as the lane does
-    // while the others arrive.  Copying them all, a message of a hundred tokens waited for nine tenths of the model over the
-    // link.  A pass longer than lane_pass keeps the GPU busy while its copies come, and the lane only adds to it: on the RTX
-    // 5070 Laptop, ms with it and without: Gemma 4 800 tokens 378 and 681, 1,600 589 and 727, 4,000 1,272 and 1,252;
-    // GLM-4.7-Flash 523 and 660, 767 and 701, 1,641 and 1,531.
-    // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
+    // others are copied (strata/moe/layer_split.hpp, on measured times: a copy, an expert's bytes at the link's speed; the
+    // lane, its bytes read once, then lane_tok_s a byte for each of its tokens; the GPU's own work, rest_s).  Only those
+    // tokens' rows cross the link, lane_rows a layer at most.  A pass whose next layer is copied ahead leaves that layer's
+    // least used experts out of the copies, as many as the lane has time for.  Copying them all, a message of a hundred
+    // tokens waited for nine tenths of the model over the link.
     // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.  MANTISSA_G4_LANE_ROWS:
     // the longest pass with a lane.
     static constexpr int kLaneRows = 512;
     static constexpr double kLaneRead = 1.0 / 60e9;   // (s a byte: the lane reading host memory)
-    int lane_prompt = 16, lane_rows = 0, lane_pass = 2048;
+    bool lane_prompt = true;
+    int lane_rows = 0, lane_pass = 2048;
     int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)
@@ -1734,6 +1732,7 @@ struct Engine {
     std::vector<char> slot_pending;            // a slot's admission copy is on its way: in the batch slot_batch
     float *h_z = nullptr, *h_moe = nullptr;
     cudaEvent_t ev_now = nullptr, ev_next = nullptr, ev_lane = nullptr;   // (ev_lane: the lane's rows are in host memory)
+    cudaEvent_t ev_rest0 = nullptr, ev_rest1 = nullptr;   // (timed: the GPU's work between a layer's experts and the next router)
     int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
 
     // dumps
@@ -3075,6 +3074,8 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&ev_next, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&ev_lane, cudaEventDisableTiming));
+            CK(cudaEventCreate(&ev_rest0));
+            CK(cudaEventCreate(&ev_rest1));
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = strata::platform::within_cpu_limit(g4cpu::lane_threads());
@@ -3111,8 +3112,8 @@ struct Engine {
             strata_cpu_rest_wanted() = true;   // (measured on this engine; MANTISSA_CPU_REST=0: they spin)
             resting = strata_cpu_rests() && g4cpu::rest_waits(true);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
-            if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
-            lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, kLaneRows) : cpu_max_t;
+            if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = false;
+            lane_rows = lane_prompt ? std::max(cpu_max_t, kLaneRows) : cpu_max_t;
             if (const char* v = std::getenv("MANTISSA_G4_LANE_ROWS")) lane_pass = std::max(cpu_max_t, std::atoi(v));
             CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
@@ -3136,9 +3137,7 @@ struct Engine {
         CK(cudaMalloc(&attn_part, attn_part_cap * 4));
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
                                                              std::to_string(cpu_max_t) + " tokens" +
-                                                             (lane_prompt > 0 ? ", in a prompt's the experts with up to " +
-                                                                                    std::to_string(lane_prompt) + " tokens"
-                                                                              : std::string())).c_str()
+                                                             (lane_prompt ? ", in a prompt's the experts few tokens picked" : "")).c_str()
                                                        : "off");
         // the link's speed, host to device, from pinned memory (what a missed expert costs)
         // (from the first layer whose experts are pinned: with a cap, or the first layers dense, it need not be 0)
@@ -3168,6 +3167,7 @@ struct Engine {
         // the experts the last runs used most, after the zeros: before them (as up to 60f52cee) the cache's map said
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
+        mla_heads_first();   // (before the cache has experts: its pass takes the slots of a prompt's)
         warm_load();
         if (const char* v = std::getenv("MANTISSA_G4_CACHE_CHECK")) cache_check_on = std::atoi(v) != 0;
         cache_check("after the load");
@@ -3488,11 +3488,11 @@ struct Engine {
     }
     // (the buffers of a short pass are as long as the next power of two, not pchunk's: a message of a hundred tokens took
     // the slots of 4,096 rows, a third of Gemma 4's cache, which came back empty)
-    void big_begin(int T, int pos0) {
+    void big_begin(int T, int pos0, bool heads = false) {   // (heads: MLA's keys by head whatever they are worth)
         int R = 2 * chunk;
         while (R < T) R *= 2;
         R = std::min(R, pchunk);
-        mh_on = mh_fits && mla_heads_on(T, pos0);
+        mh_on = mh_fits && (heads || mla_heads_on(T, pos0));
         big_lent = std::min(n_borrow, (int) ((big_layout(R, nullptr) + 256 + cls_size.back() - 1) / cls_size.back()));
         uint8_t* base = lend_slots(n_main - big_lent);
         big_saved.clear();
@@ -3508,6 +3508,22 @@ struct Engine {
         }
 #endif
         big = true;
+    }
+    // MLA's keys by head, once at load on rows of zeros: the driver and cuBLAS load a kernel's code at its first launch, and
+    // the first long prompt waited 240 ms for these (GLM-4.7-Flash, RTX 5070 Laptop).  The positions it writes are those
+    // the cache never has on loan, and no prompt's yet
+    void mla_heads_first() {
+        const int T = std::min({pchunk, 2 * kv_head, max_ctx});
+        if (!mh_fits || T <= chunk || check_on()) return;
+        for (int li = 0; li < c.n_layers; ++li) {
+            if (!L[li].mla || T > L[li].mc.slots) continue;
+            big_begin(T, 0, true);
+            CK(cudaMemsetAsync(h, 0, (size_t) T * c.n_embd * 4, s));
+            mla_prompt(li, T, 0);
+            big_end(T, false);
+            CK(cudaStreamSynchronize(s));
+            return;
+        }
     }
     // the pass's last row (its hidden state, after the final norm) back where keep_hidden reads it, the buffers back
     void big_end(int T, bool logits_done) {
@@ -4758,13 +4774,21 @@ struct Engine {
         // MTP block (n_trunk) - its guesses, and a prompt's rows after its pass
         auto layers = [&](int l_from, int l_to, int T, int pos0, bool dev_pass) {
         const float* x_ready = nullptr;
-        int ahead_n = 0, left_n = 0;   // (a layer's experts copied ahead during the one before it, and those left to the CPU)
-        double left_s = 0;             // (the lane's time for one of these)
+        // a layer's experts not in the cache, the likely busiest first, and how many of them were copied ahead during the
+        // layer before; how many to leave to the CPU (< 0: not known yet); the GPU's work around the experts, once timed
+        std::vector<int> cand;
+        int ahead_n = 0;
+        double leave = -1, rest_s = 0;
+        bool rest_on = false;
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
             chk_layer = li;
+            const bool lane = !l.dense && pool && lane_on && n_slots > 0 && l.cpu_ok &&
+                              (T <= cpu_max_t || (lane_prompt && T <= lane_pass));
+            const bool shared_out = lane && T > cpu_max_t;   // (the missing experts between the lane and the copies)
+            if (shared_out && !std::exchange(rest_on, true)) CK(cudaEventRecord(ev_rest0, s));
             // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end)
             const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks;
             const bool plain = dev_pass && !c.gemma;   // (the other models': k_plain_mid, k_plain_end)
@@ -4969,18 +4993,16 @@ struct Engine {
                                         : shared_early ? std::function<void()>(shared_experts)
                                                        : std::function<void()>());
             } else {
-                const bool lane = pool && lane_on && n_slots > 0 && l.cpu_ok &&
-                                  (T <= cpu_max_t || (lane_prompt > 0 && T <= lane_pass));
-                const int ahead = std::exchange(ahead_n, 0), left = std::exchange(left_n, 0);
+                const int ahead = std::exchange(ahead_n, 0);
                 const double x_bytes = (double) (l.gu_bytes + l.dn_bytes);
                 const auto copy_s = [&](const Layer& of) {   // (an expert's copy; from pageable memory the driver goes through its own)
                     const double link = pcie_gbs > 0 ? pcie_gbs : 12.0;
                     return (double) (of.gu_bytes + of.dn_bytes) / ((of.pinned ? link : std::min(link, 8.0)) * 1e9);
                 };
-                const double t_copy = copy_s(l);
-                const auto lane_s = [&](double n) { return x_bytes * (kLaneRead + lane_tok_s * n); };   // (an expert of n tokens)
                 d2h_kernel(h_rl_d, rl, (size_t) T * c.n_expert);
+                if (shared_out) CK(cudaEventRecord(ev_rest1, s));
                 CK(cudaStreamSynchronize(s));
+                if (float ms = 0; shared_out && cudaEventElapsedTime(&ms, ev_rest0, ev_rest1) == cudaSuccess) rest_s = ms * 1e-3;
                 if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
                 pick_e.resize((size_t) T * c.n_used);
                 pick_w.resize((size_t) T * c.n_used);
@@ -5085,9 +5107,22 @@ struct Engine {
                 std::vector<int> to_admit;
                 int n_cpu = 0;   // (the experts of cpu_jobs)
                 const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-                // which missing experts the lane computes: all of them in a short pass, in a prompt's the ones with
-                // the fewest tokens while the lane's time stays under the copies' (the rest copied, as without it)
+                // which missing experts the lane computes: all of them in a short pass, in a prompt's the ones with the
+                // fewest tokens, as many as end the layer soonest (the rest copied, as without it)
                 std::vector<char> on_cpu(lane ? c.n_expert : 0, 0);
+                const auto absent = [&](int of) {   // (a layer's experts not in the cache, the likely busiest first)
+                    std::vector<int> v;
+                    const int k0 = of * c.n_expert;
+                    for (int e = 0; e < c.n_expert; ++e)
+                        if (!where.count(k0 + e)) v.push_back(e);
+                    if (!score.empty())
+                        std::stable_sort(v.begin(), v.end(), [&](int a2, int b2) { return score[k0 + a2] > score[k0 + b2]; });
+                    return v;
+                };
+                // (the next layer's experts copied during this one: in a big pass, and in a shorter one where an expert gets
+                // 4 tokens or more on average - most of a layer's are used, and the CPU has the ones least likely to)
+                const bool ahead_too = overlap && n_slots > 0 && (big || (lane && T * c.n_used >= 4 * c.n_expert)) &&
+                                       li + 1 < l_to && !L[li + 1].dense;
                 std::vector<int> lane_at(lane ? T : 0, -1);   // (a token's row in the lane's)
                 int lane_n = 0;
                 const auto to_lane = [&](int e) {   // (false: its tokens' rows are too many)
@@ -5113,13 +5148,16 @@ struct Engine {
                         std::stable_sort(ms.begin(), ms.end(), [&](int a2, int b2) {
                             return off[a2 + 1] - off[a2] < off[b2 + 1] - off[b2];
                         });
-                        // (copies ahead: the lane has the time the next layer's take, and this layer's are here)
-                        double cpu_t = 0, copy_left = t_copy * (double) (ahead ? ahead : (int) ms.size() - 1);
-                        for (int e : ms) {
-                            const int n = off[e + 1] - off[e];
-                            if (n > lane_prompt || cpu_t + lane_s(n) > copy_left || !to_lane(e)) break;
-                            cpu_t += lane_s(n);
-                            if (!ahead) copy_left -= t_copy;
+                        const strata::moe::LayerTimes at{copy_s(l), x_bytes * kLaneRead, x_bytes * lane_tok_s, rest_s};
+                        std::vector<int> n_of;
+                        for (int e : ms) n_of.push_back(off[e + 1] - off[e]);
+                        const int m = strata::moe::cpu_share(n_of, ahead, at).cpu;
+                        for (int i = 0; i < m && to_lane(ms[(size_t) i]); ++i) {}
+                        if (ahead_too) {   // (the next layer's share: what would have been best here, its tokens now known)
+                            n_of.clear();
+                            for (int e : ahead ? cand : absent(li)) n_of.push_back(off[e + 1] - off[e]);
+                            const int best = strata::moe::leave_share(n_of, at);
+                            leave = leave < 0 ? best : 0.5 * (leave + best);
                         }
                     }
                     if (lane_n > 0) {
@@ -5145,23 +5183,16 @@ struct Engine {
                 // compute stream had before this layer's experts (ev_next: the last readers of the slots taken)
                 bool next_later = false;
                 auto prefetch_next = [&] {
-                    std::vector<int> next;
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        const int key = (li + 1) * c.n_expert + e;
-                        if (!where.count(key)) next.push_back(key);
-                        else if (!touched.empty()) touched[key] = epoch;
-                    }
-                    if (!score.empty())   // (as the misses: the likely busiest first)
-                        std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
-                    if (lane && L[li + 1].cpu_ok && !score.empty()) {   // (the least used to the CPU, which ends with the copies)
-                        if (left_s <= 0) left_s = lane_s(std::max(1.0, 0.4 * T * c.n_used / c.n_expert));
-                        const double t_next = copy_s(L[li + 1]);
-                        left_n = (int) ((double) next.size() * t_next / (t_next + left_s));
-                        next.resize(next.size() - (size_t) left_n);
-                    }
+                    std::vector<int> next = absent(li + 1);
+                    if (!touched.empty())
+                        for (int e = 0; e < c.n_expert; ++e)
+                            if (const int key = (li + 1) * c.n_expert + e; where.count(key)) touched[key] = epoch;
+                    cand = next;
+                    if (shared_out && L[li + 1].cpu_ok && !score.empty() && leave > 0)   // (the least used to the CPU)
+                        next.resize(next.size() - std::min(next.size(), (size_t) std::lround(leave)));
                     ahead_n = (int) next.size();
-                    for (int key : next) {
-                        admit(li + 1, key % c.n_expert, ev_next);
+                    for (int e : next) {
+                        admit(li + 1, e, ev_next);
                         --admitted;
                     }
                     if (!next.empty()) copies_go();
@@ -5190,9 +5221,7 @@ struct Engine {
                         if (T > cpu_max_t) copies_go();
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
-                    // (in a shorter pass too, where an expert gets 4 tokens or more on average: most of a layer's are used,
-                    // and the CPU has the ones least likely to)
-                    if ((big || (lane && T * c.n_used >= 4 * c.n_expert)) && li + 1 < l_to && !L[li + 1].dense) {
+                    if (ahead_too) {
                         // (in groups, after this layer's launches: queueing 130 copies took the host 5 ms a layer, and
                         // the GPU waited for them)
                         admit_after(ev_next);
@@ -5266,10 +5295,10 @@ struct Engine {
                         lane_tok_s = 0.8 * lane_tok_s + 0.2 * tok;
                         lane_job_s = lane_job_s > 0 ? 0.8 * lane_job_s + 0.2 * t / nj : t / nj;
                         lane_prompt_jobs += (long) cpu_jobs.size();
-                        if (left > 0) left_s = 0.5 * (left_s + t / left);
                     }
                     k_lane_add<<<lane_n, 256, 0, s>>>(h_moe_d, h_ltok_d, moe, E);
                 }
+                if (shared_out) CK(cudaEventRecord(ev_rest0, s));
             }
             mark(3);
             if (c.gemma && fuse_norms) {
