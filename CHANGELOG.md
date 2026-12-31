@@ -25,6 +25,13 @@ only.
 **GLM-4.7-Flash writes about 12% faster and Gemma 4 without Drafting about 6%**, on an RTX 5070 Laptop 8 GB: 69 to 77 tok/s
 and 72 to 76 on code. Part of it is for an RTX 50 only. Not tried on another card.
 
+**Models on llama.cpp draft too, wherever llama.cpp has a drafter for them.** It is on by default, and Tune for this PC turns
+it off where the model writes faster without. On an RTX 5070 Laptop 8 GB Qwen3.5-9B goes from 57 to 105 tok/s with its own
+MTP layers, and to 154 with a DFlash 2 drafter; a 4,096-token prompt is read 5 to 13% slower. The setup finds the drafter in
+the model's file, beside it, in its repository or in a list of 19 models. A model already set up gets one by running its setup
+again.
+- **A drafter llama.cpp can't start with is left out**, where the model didn't start at all.
+
 **GLM-4.7-Flash comes with its drafter.** Adding the model downloads its MTP layer too, 2 GB, and the page says so first. A
 model already set up gets it from Models › Drafting › MTP.
 
