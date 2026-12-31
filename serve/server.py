@@ -10277,7 +10277,8 @@ def make_handler(svc: Service):
             if note_ask:
                 if helper is None or helper.note is None:
                     raise ValueError("strata_note_ask needs strata_note, and a chat with its tools on")
-                messages = worknote.ask_messages(messages)
+                helper.note.asked = helper.note.whole = True
+                messages = worknote.ask_messages(messages, req["strata_note"])
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")

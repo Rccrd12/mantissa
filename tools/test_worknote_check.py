@@ -22,6 +22,10 @@ WEB = ROOT / "serve" / "web"
 NOTE = [{"goal": "Print the visits of each address", "avoid": ["no regular expressions", "lines under 80 characters"]},
         {"failed": ["the csv module on a comma: one column"], "check": ["top.py"]}, {"proved": "python top.py"},
         {"done": ["--errors"], "by": "python top.py --errors", "next": "JSON export"}]
+# said again, in other words, with more, as done after not checked; a next step that is over
+AGAIN = NOTE + [{"avoid": ["No regular expressions; every line under 80 characters - never spaces"], "failed": ["the CSV module, on commas: one column"]},
+                {"check": ["the tests", "top.py"], "next": ""}, {"done": ["The tests.", "--errors counts 404"]}, {"done": ["part 1"], "by": "python a.py"},
+                {"done": ["part 10", "Part 1!"], "by": "python b.py"}, {"proved": "python c.py"}]
 
 
 class Words(unittest.TestCase):
@@ -36,9 +40,12 @@ class Words(unittest.TestCase):
     def test_the_note_reads_as_the_pages(self):
         r = subprocess.run(["node", "--input-type=module", "-e", f"""
 const n = await import({json.dumps((WEB / 'worknote-core.js').as_uri())});
-console.log(JSON.stringify(n.noteText({json.dumps(NOTE)}.reduce((x, a) => n.applyNote(x, a), null))));"""],
+const adds = {json.dumps(AGAIN)};
+console.log(JSON.stringify(adds.map((_, k) => n.noteText(adds.slice(0, k + 1).reduce((x, a) => n.applyNote(x, a), null)))));"""],
                            capture_output=True, encoding="utf-8", timeout=60)
-        self.assertEqual(json.loads(r.stdout), wc.note_text(wc.note_of(NOTE)), r.stderr)
+        for k, text in enumerate(json.loads(r.stdout)):
+            self.assertEqual(text, wc.note_text(wc.note_of(AGAIN[:k + 1])), r.stderr)
+        self.assertEqual(text.count("one column"), 1)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
     def test_where_the_work_stands_as_the_pages(self):
@@ -47,14 +54,25 @@ console.log(JSON.stringify(n.noteText({json.dumps(NOTE)}.reduce((x, a) => n.appl
         good, write = c("run_command", True, worknote={"proved": "python a.py"}), c("workspace_write", True)
         cases = [[], [write], [write, good], [write, good, write], [good, c("run_command", False)], [good, c("run_command", True)],
                  [good, c("work_note", True, worknote={"goal": "x"})], [good, c("run_command", False, skipped=True)], [c("workspace_read", True)]]
+        # (which case each answer is, and what the note was asked for after it added)
+        turns = [[[1, None]], [[6, None]], [[6, None], [0, None]], [[1, []]], [[1, []], [0, None]], [[1, []], [0, []]], [[1, []], [0, []], [0, None]],
+                 [[1, []], [0, [{"next": "x"}]], [0, None]], [[1, []], [0, []], [2, None]], [[1, []], [0, []], [0, []], [2, []], [0, None]],
+                 [[1, []], [0, []], [0, []], [0, None]], [[1, []], [0, []], [0, []], [0, None], [2, None]]]
         page = [[{**x, "state": "skipped" if x.get("skipped") else "done"} for x in case] for case in cases]
         r = subprocess.run(["node", "--input-type=module", "-e", f"""
 const n = await import({json.dumps((WEB / 'worknote-core.js').as_uri())});
-console.log(JSON.stringify({json.dumps(page)}.map((tools) => n.soFar([{{role: "assistant", tools}}]))));"""],
+const cases = {json.dumps(page)}, of = (tools) => [{{role: "assistant", tools}}], q = {{role: "user", text: "q"}};
+const turns = {json.dumps(turns)}.map((chat) => chat.flatMap(([k, noteAdds]) => [q, {{...of(cases[k])[0], ...(noteAdds ? {{noteAdds}} : {{}})}}]));
+console.log(JSON.stringify([cases.map((x) => n.soFar(of(x))), turns.map(n.behind),
+                            cases.map((x) => [n.isJob({{messages: []}}, of(x)), n.isJob({{messages: []}}, of([...x, ...x]))])]));"""],
                            capture_output=True, encoding="utf-8", timeout=60)
-        self.assertEqual(json.loads(r.stdout), [wc.so_far(case) for case in cases], r.stderr)
+        so_far, behind, job = json.loads(r.stdout)
+        self.assertEqual(so_far, [wc.so_far(case) for case in cases], r.stderr)
+        self.assertEqual(behind, [wc.behind([{"calls": cases[k], "after": after} for k, after in chat]) for chat in turns])
+        self.assertEqual(set(behind), {True, False})
+        self.assertEqual(job, [[wc.is_job(case, wc.note_of([])), wc.is_job(case * 2, wc.note_of([]))] for case in cases])
+        self.assertTrue(wc.is_job([], wc.note_of(NOTE)))
         self.assertEqual({k: wc.so_far([], wc.note_of(NOTE[1:]))[k] for k in ("noted", "goal")}, {"noted": True, "goal": False})
-        self.assertEqual([wc.behind(case) for case in cases], [bool(case) and case[-1]["name"] != "work_note" for case in cases[:7]] + [True, True])
 
     def test_an_answer_that_says_nothing_failed(self):
         """Words of the 31 December run: the failed way's own words were there, but to say that nothing had failed."""
@@ -86,8 +104,10 @@ class Job(unittest.TestCase):
             call("work_note", "The note.", goal="Count the visits", avoid="no regular expressions\nlines under 80"),
             call(W.WRITE, "The log.", path="visits.log", content="10.0.0.7 | /home | 200"), "</think>\n\nWritten.",
             call("work_note", "The log is there.", done="visits.log"),
-            "</think>\n\nThe option is there.", "</think>\n\nNext, the JSON.",
-            call("work_note", "The rest.", failed="splitting on a comma", next="JSON export"),
+            "</think>\n\nThe option is there.", "</think>\n\nNothing.",
+            "</think>\n\nNext, the JSON.", "</think>\n\nNothing.",
+            # (two answers without tools and nothing to add: not asked after the next, only before the summary)
+            "</think>\n\nA teapot.", call("work_note", "The rest.", failed="splitting on a comma", next="JSON export"),
             "</think>\n\nThey count visits.", "</think>\n\nVisits, JSON next.",
             "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next.",
             *(x for i in "abc" for x in (f"Aside {i}1.", f"Aside {i}2.", f"Summary {i}.")),
@@ -121,20 +141,22 @@ class Job(unittest.TestCase):
         self.assertEqual([(c["name"], c["ok"]) for c in calls], [("work_note", True), (W.WRITE, True)])
         self.assertEqual(calls[1]["arguments"]["path"], "visits.log")
         self.assertIn("visits: 2 calls, 1 to the note, 0 commands (0 failed) in ", said)
-        self.assertRegex(said, r"asked while it worked  0, written 0: - s; after an answer 1, written 1: [\d.]+ s; the first word after")
+        self.assertRegex(said, r"asked while it worked  0, written 0: - s; after an answer 3, written 1: [\d.]+, [\d.]+, [\d.]+ s; the first word after")
+        self.assertIn("after the aside        0 lines more, goal and next as they were", said)
         prompts = [engine.prompt_text(i) for i in range(len(engine.prompts))]
-        self.assertEqual(len(prompts), 10 + 9 + 2)
+        self.assertEqual(len(prompts), 13 + 9 + 2)
         self.assertNotIn("visits.log\n</parameter>\n</function>", prompts[4], "asked after the answer: not in the chat")
-        del prompts[3]
+        self.assertIn("which now says, word for word:\n\nGoal: Count the visits", prompts[3])
+        del prompts[7], prompts[5], prompts[3]
         self.assertEqual(later["summaries"], ["Summary a.", "Summary b.", "Summary c."])
-        self.assertIn("Summary a.", prompts[12])         # (the chat goes on from the last summary, and the next holds it)
-        self.assertIn("Aside b2.", prompts[14])
-        self.assertNotIn("Aside b2.", prompts[17])
-        self.assertIn("Summary c.\n\nYour work note", prompts[19])
-        for i in range(5):                               # each request goes on from the one before: nothing is read again
+        self.assertIn("Summary a.", prompts[13])         # (the chat goes on from the last summary, and the next holds it)
+        self.assertIn("Aside b2.", prompts[15])
+        self.assertNotIn("Aside b2.", prompts[18])
+        self.assertIn("Summary c.\n\nYour work note", prompts[20])
+        for i in range(6):                               # each request goes on from the one before: nothing is read again
             self.assertEqual(os.path.commonprefix([prompts[i], prompts[i + 1]]), prompts[i], f"prompt {i + 1}")
-        self.assertNotIn("Your work note", prompts[7])
-        self.assertIn("Tried and didn't work, don't try again:\n- splitting on a comma", prompts[8])
+        self.assertNotIn("Your work note", prompts[8])
+        self.assertIn("Tried and didn't work, don't try again:\n- splitting on a comma", prompts[9])
 
 
     def test_lines_asked_for_while_it_works(self):

@@ -348,17 +348,21 @@ you said not to do. With **Files** on, the model has a tool, `work_note`, for a 
 what not to do, what is done, what was tried and didn't work, and the next step.
 
 - **It opens beside the chat**, from the clipboard at the top right once there is one, or from Ctrl K. Every line can be
-  changed, added or deleted, also while the model works. The model only adds lines and never deletes yours; it can
-  rewrite just the goal and the next step. A part keeps 12 to 24 lines, and past them the oldest leaves.
+  changed, added or deleted, also while the model works. The model only adds lines; it can rewrite just the goal and the
+  next step. A line that says all another one says, and more, takes its place. A part keeps 12 to 24 lines, and past them
+  the oldest leaves.
 - **Done needs a check.** A line counts as done after a command that ended well following the last change to the files,
   and says which one. Before that it stays under **Not checked yet**, and moves by itself when a command ends well.
 - **It is written while the model works.** Left to themselves the models almost never write in it, so in a job of 6 tool
   calls or more Mantissa asks at the moments that matter: when something the model changed works, when what it tries has
   failed twice, after 8 rounds without a line, and once when the context is 70% full. The model's next words are then the
   line itself, without thinking about it first, and the job goes on. There are always 3 rounds or more between two
-  lines. A model on llama.cpp's own server is asked in words only.
-- **After an answer that used tools the note is brought up to date** while you read, unless its last call was already a
-  line of the note. A message, a summary or a question in another chat stops that at once, and the next answer asks again.
+  lines, and the goal doesn't change there. A model on llama.cpp's own server is asked in words only.
+- **After each answer of a job the note is brought up to date** while you read: with what the tools did, and with a rule or
+  a next step you gave in your message. The model reads the note as it is and adds what is missing. A job begins at 6 tool
+  calls, or at 3 when a file was changed or a command ran. A message, a summary or a question in another chat stops the
+  update at once, and the next answer asks again. When two answers in a row without tools had nothing to add, it waits for
+  the tools to run again.
 - **Under a summary it goes back whole**, word for word, and before compacting a job Mantissa asks for what is still
   missing. In 8 small jobs on 31 December 2026, half with Qwen4 35B A3B in IQ3_XXS and half with Mistral 5 Nano in Gyro-S,
   after three summaries more the way that had failed was still known in 8 jobs of 8 with the note, and in 1 of 8 without.

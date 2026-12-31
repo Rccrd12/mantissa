@@ -11,7 +11,7 @@ import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.j
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders, syncOn} from "./sync.js";
-import {applyNote, behind, copyOf, isJob, noteOf, questionNote, soFar, summaryNote, unseen} from "./worknote-core.js";
+import {applyNote, behind, copyOf, isJob, noteOf, noteText, questionNote, soFar, summaryNote, unseen} from "./worknote-core.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -625,8 +625,9 @@ const ASK_MAX = 1024;
 async function askNote(c, upto, signal) {
   const last = c.messages[upto - 1], used = last.usage && !last.error ? last.usage.prompt + (last.usage.completion || 0) : 0;
   if (S.health.max_context && used + ASK_MAX + 400 > S.health.max_context) return;
-  const body = {...requestOf(c, c.messages.slice(0, upto)), max_tokens: ASK_MAX, strata_note_ask: true,
+  const msgs = c.messages.slice(0, upto), body = {...requestOf(c, msgs), max_tokens: ASK_MAX, strata_note_ask: true,
                 ...(c.incognito ? {strata_private: true} : {})};
+  if (body.strata_note) body.strata_note = {...body.strata_note, text: noteText(noteOf(c, msgs))};   // (so it isn't said twice)
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
     const adds = [];
@@ -638,9 +639,9 @@ async function askNote(c, upto, signal) {
     if (e.name === "AbortError") throw e;          // (Stop; anything else: summed up all the same)
   }
 }
-// After an answer that worked with tools in a long job, the note is brought up to date while the user reads.  It never
-// makes anyone wait: a question, a summary or another chat's turn ends it (stopNoting), and the next answer asks again.
-// c: only that chat's.
+// After each answer of a job, the note is brought up to date while the user reads: with what the tools did, and with what
+// the user said, which may be a rule or the next step.  It never makes anyone wait: a question, a summary or another chat's
+// turn ends it (stopNoting), and the next answer asks again.  c: only that chat's.
 function stopNoting(c = null) {
   if (!S.noting || (c && S.noting.chat !== c)) return;
   S.noting.controller.abort();

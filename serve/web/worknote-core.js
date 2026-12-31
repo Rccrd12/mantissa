@@ -12,6 +12,24 @@ export const TITLES = {goal: "Goal", avoid: "Don't", done: "Done", check: "Not c
 const lineOf = (x) => (typeof x === "string" ? {text: x} : x || {});
 // two lines that say the same: the letters and digits, whatever the case, the spaces and the punctuation
 const keyOf = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+// a line's words, the articles and the like aside (English and Italian: in another language they count as words)
+const SMALL = new Set(("a an the of to in is it and or for with by il lo la le i gli l un una di da del della dei e ed è o per con su che").split(" "));
+const wordsOf = (s) => (String(s || "").toLowerCase().match(/[\p{L}\p{N}_.:/\\=%-]+/gu) || []).map((w) => w.replace(/^[.:]+|[.:]+$/g, ""))
+  .filter((w) => /[\p{L}\p{N}]/u.test(w) && !SMALL.has(w));
+const plain = (w) => /^\p{L}+$/u.test(w);
+function sameWord(a, b) {                         // ("chars" and "characters", "importo" and "importi"; a name or a number only as it is)
+  if (a === b) return true;
+  if (!plain(a) || !plain(b)) return false;
+  let k = 0;
+  while (k < a.length && a[k] === b[k]) k++;
+  return k >= 4 && k >= 0.7 * Math.min(a.length, b.length);
+}
+const denies = (s) => /\b(no|not|non|never|mai|without|senza)\b|n['’]t\b/i.test(s);
+// whether line `b` says all that line `a` says: the same words, in whatever order, and both or neither with a "not"
+function within(a, b) {
+  const x = wordsOf(a), y = wordsOf(b);
+  return x.length > 1 && denies(a) === denies(b) && x.every((w) => y.some((v) => sameWord(w, v)));
+}
 export const isEmpty = (n) => !n || !(n.goal || n.next || LINES.some((k) => (n[k] || []).length));
 export const copyOf = (n) => ({goal: (n && n.goal) || "", avoid: [...((n && n.avoid) || [])], done: ((n && n.done) || []).map((d) => ({...lineOf(d)})),
                                check: [...((n && n.check) || [])], failed: [...((n && n.failed) || [])], next: (n && n.next) || ""});
@@ -22,9 +40,12 @@ export function applyNote(note, add) {
   const n = copyOf(note);
   if (!add) return n;
   const put = (part, line) => {
-    const list = n[part], key = keyOf(lineOf(line).text), at = list.findIndex((x) => keyOf(lineOf(x).text) === key);
+    const list = n[part], text = lineOf(line).text, key = keyOf(text);
     if (!key) return;
+    let at = list.findIndex((x) => keyOf(lineOf(x).text) === key || within(text, lineOf(x).text));
     if (at >= 0) { if (part === "done" && line.by) list[at].by = line.by; return; }
+    at = list.findIndex((x) => within(lineOf(x).text, text));      // (it says that and more: in its place)
+    if (at >= 0) { list[at] = part === "done" && !line.by && list[at].by ? {...line, by: list[at].by} : line; return; }
     if (part === "avoid" && list.length >= MOST.avoid) return;
     list.push(line);
     if (list.length > MOST[part]) list.shift();
@@ -39,7 +60,7 @@ export function applyNote(note, add) {
   for (const text of add.failed || []) put("failed", text);
   for (const text of add.done || []) { drop("check", text); put("done", add.by ? {text, by: add.by} : {text}); }
   for (const text of add.check || []) if (!n.done.some((d) => keyOf(d.text) === keyOf(text))) put("check", text);
-  if (add.next) n.next = add.next;
+  if (add.next != null) n.next = add.next;         // ("": nothing is left to do)
   else if (n.next && [...(add.done || []), ...(add.check || [])].some((t) => keyOf(t) === keyOf(n.next))) n.next = "";
   return n;
 }
@@ -109,15 +130,25 @@ export function soFar(msgs, note = null) {
   return out;
 }
 
-// a long job: its note begun, or as many calls of its tools as this since the last summary (serve/worknote.py JOB_CALLS)
+// a job: its note begun, or as many calls of its tools as this since the last summary (serve/worknote.py JOB_CALLS); half
+// of them once a file was changed or a command ran
 export const JOB_CALLS = 6;
-export const isJob = (chat, msgs) => !!noteOf(chat) || soFar(msgs).calls >= JOB_CALLS;
-// whether tools ran after the last word in the note: the model's own, or what it was asked for after an answer
+export function isJob(chat, msgs) {
+  if (noteOf(chat)) return true;
+  const s = soFar(msgs);
+  return s.calls >= (s.by || s.changed ? JOB_CALLS / 2 : JOB_CALLS);
+}
+// whether something happened after the last word in the note, the model's own or what it was asked for after an answer:
+// tools that ran, or a message of the user, who may have given a rule or the next step.  Once two answers in a row without
+// tools had nothing to add the chat has gone on to other things, and only tools count until they run again.
 export function behind(msgs) {
-  let on = false;
+  let on = false, empty = 0;
   for (const m of msgs) {
+    if (m.role === "user") { on = on || empty < 2; continue; }
+    const tools = (m.tools || []).some(ran);
+    if (tools) empty = 0;
     for (const t of m.tools || []) if (t.worknote && t.name === "work_note") on = false; else if (ran(t)) on = true;
-    if (m.noteAdds) on = false;
+    if (m.noteAdds) { on = false; empty = tools || m.noteAdds.length ? 0 : empty + 1; }
   }
   return on;
 }
