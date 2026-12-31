@@ -4787,12 +4787,14 @@ struct Engine : RowBufs {
     // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
     // caches need nothing: they are written over from there.  NEMO_CKPT of them (8; 0 turns off these and the prefix
     // ones): a prompt's as it is read and at its end, and an answer's every ckpt_every tokens, its last two
-    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it).
+    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it; the others thin out going
+    // back, so a prompt that parts far back still finds one).
     // Beside them, prefix checkpoints: the state where a request parted from the one before it after a long shared
     // start (a new chat after another: the same system prompt and tools, then another question), or where its last
     // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
-    // while the conversation the caches hold has them too.  Also where the tools start: Mistral's prompt has them just
-    // before the last user message, so the next turn parts there.  kPrefixes of them.
+    // while the conversation the caches hold has them too.  Also where the tools start.  kPrefixes of them: one another
+    // conversation left goes first, and the last one before this one's first message (chat_start) stays, a new chat
+    // goes back to it.
     // With --mtp a checkpoint also keeps the head's pending rows (m_hin: the trunk's outputs it has not read yet, and
     // the tokens after them); the head's own KV cache before them is the conversation's, as the trunk's is
     struct Ckpt {
@@ -4803,6 +4805,8 @@ struct Engine : RowBufs {
     static constexpr int kPrefixLeast = 512;   // (a shared start this much past where the request starts: worth one)
     int user_token = -1;                       // (the role token of a user message: Mistral's [INST])
     int tools_token = -1;                      // ([AVAILABLE_TOOLS]: the tools go before the first user message)
+    int chat_start = 0;                        // (where the request's first user message starts, 0: it has none)
+    int turn_end = 0;                          // (answer_slot's turn: the prompt's end, not a "keep going"'s after it)
     // --vision: the request's picture rows, by position (nullptr: the token's own embedding).  A picture's [IMG]
     // positions read the rows mantissa-vision wrote in place of the token's row, in the trunk and the MTP head alike
     std::vector<const float*> pos_row;
@@ -4851,20 +4855,31 @@ struct Engine : RowBufs {
             c->pend_tok = pend_tok;
         }
     }
-    // the checkpoint the recurrence after p tokens goes into: the oldest of its kind that `taken` has no mark on, or
-    // nullptr where one has it already.  prefix: with the tokens, toks[0 .. p)
+    // the checkpoint the recurrence after p tokens goes into: one of its kind that `taken` has no mark on, the one whose
+    // loss costs least (answer_slot.hpp), or nullptr where one has it already.  prefix: with the tokens, toks[0 .. p)
     Ckpt* ckpt_pick(bool prefix, int p, const int* toks, const std::vector<Mark>& taken = {}) {
         if (p <= 0) return nullptr;
-        Ckpt* c = nullptr;
+        std::vector<int> at;
+        std::vector<char> keep;
+        std::vector<Ckpt*> of;
+        int first = 0;   // (the last prefix one before the chat's first message)
         for (Ckpt& k : ckpts) {
             if (k.prefix != prefix) continue;
-            if (std::any_of(taken.begin(), taken.end(), [&](const Mark& m) { return m.c == &k; })) continue;
-            if (k.pos == p && (!prefix || std::equal(k.toks.begin(), k.toks.end(), toks))) return nullptr;
-            if (c == nullptr || k.pos < c->pos) c = &k;
+            const auto m = std::find_if(taken.begin(), taken.end(), [&](const Mark& x) { return x.c == &k; });
+            // (another conversation's, or past where this one is written over: free)
+            const bool live = k.pos > 0 && (!prefix || (k.pos <= p && std::equal(k.toks.begin(), k.toks.end(), toks)));
+            if (m == taken.end() && live && k.pos == p) return nullptr;
+            of.push_back(&k);
+            at.push_back(m != taken.end() ? m->pos : live ? k.pos : 0);
+            keep.push_back(m != taken.end());
+            if (prefix && at.back() <= chat_start) first = std::max(first, at.back());
         }
-        return c;
+        const int stays = prefix ? first : turn_end;
+        for (size_t i = 0; i < at.size(); ++i) keep[i] = keep[i] || (at[i] > 0 && at[i] == stays);
+        const int i = strata::moe::spare_slot(at, keep, p, ckpt_every);
+        return i < 0 ? nullptr : of[(size_t) i];
     }
-    // the recurrence as it is now, after the p tokens toks[0 .. p), as a prefix checkpoint (replacing the oldest one)
+    // the recurrence as it is now, after the p tokens toks[0 .. p), as a prefix checkpoint
     void ckpt_save_prefix(const int* toks, int p) {
         if (Ckpt* c = ckpt_pick(true, p, toks)) {
             ckpt_write(c);
@@ -4872,7 +4887,7 @@ struct Engine : RowBufs {
             c->toks.assign(toks, toks + p);
         }
     }
-    // the recurrence as it is now, after pos tokens (replacing the oldest checkpoint)
+    // the recurrence as it is now, after pos tokens
     void ckpt_save(int p) {
         if (Ckpt* c = ckpt_pick(false, p, nullptr)) {
             ckpt_write(c);
@@ -4887,7 +4902,7 @@ struct Engine : RowBufs {
                 at.push_back(ckpts[i].pos);
                 of.push_back(i);
             }
-        const int k = strata::moe::answer_slot(at, start);
+        const int k = strata::moe::answer_slot(at, start, turn_end, p);
         if (k < 0) return;
         ckpt_write(&ckpts[of[k]]);
         ckpts[of[k]].pos = p;
@@ -5513,14 +5528,21 @@ int main(int argc, char** argv) {
         if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
             from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1), keys.data(), keys.size());
             ctx_ids.resize(from);
+            e.turn_end = 0;
         }
+        // (a prompt that goes on from all the engine wrote, as after the loop guard's "keep going": the turn is the same)
+        if (from == 0 || e.turn_end == 0) e.turn_end = (int) ids.size();
+        e.chat_start = 0;
+        for (size_t q = 0; e.user_token >= 0 && q < ids.size(); ++q)
+            if (ids[q] == e.user_token) { e.chat_start = (int) q; break; }
         // where this request parts from the last one after a long shared start, or else where its last user message
         // starts: a prefix checkpoint there, so the next chat with the same system prompt and tools goes on from it
+        // (after an answer: before the answer's end mark, for a prompt that has more of the answer there)
         std::vector<size_t> splits;
         if (same >= from + (size_t) Engine::kPrefixLeast && same < ids.size()) splits.push_back(same);
         else if (e.user_token >= 0)
             for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
-                if (ids[q] == e.user_token) { splits.push_back(q); break; }
+                if (ids[q] == e.user_token) { splits.push_back(q > 0 && is_eos(ids[q - 1]) ? q - 1 : q); break; }
         if (e.tools_token >= 0)   // (the next turn's prompt parts where this one's tools start)
             for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
                 if (ids[q] == e.tools_token) { splits.push_back(q); break; }

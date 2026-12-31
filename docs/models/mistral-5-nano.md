@@ -68,7 +68,7 @@ How it runs: the experts the GPU's cache holds run there, the others on the CPU 
 
 - The thinking has three levels, low, high and max, and can't be turned off; low is the default.
 - The prompt is written as Mistral's own tokenizer writes it, not by the GGUF's template (AtomicChat's has no tools): the tools and the thinking level before the first user message, as unsloth's template does too.
-- The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation a little way back, as when the loop guard drops repeats, restarts from the nearest one. A changed message far back still restarts from the beginning.
+- The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation, as when the loop guard drops repeats or a message is changed, restarts from the nearest one before that place. They are close together near the end of the chat and further apart going back, so the further back a change is, the more is read again. 4 more stay where a chat's first message and its last ones start: a new chat with the same tools and thinking level goes on from there.
 
 ## unsloth's GGUFs
 
@@ -173,4 +173,4 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_TILES`, `NEMO_ATTN_TILES` and `NEMO_ROUTER_TILES`: a long prompt's experts, attention and routers on the GPU's tensor cores, with kernels of their own for `Gyro-S` and the `IQ1_S` to `IQ2_S` files. On by default; `0` turns each off, and `NEMO_TILES=N` takes only the experts N tokens or more picked, 16 by default. `NEMO_DENSE_TILES=17` does the same with the matrices every token takes, and `NEMO_SEND_AHEAD=2048` sends a layer's experts before its routers have chosen: both off. `NEMO_TILE_CHECK=1` holds these products against exact ones, slowly, for a test.
 - `NEMO_PROMPT_SPLIT=0` or `1`: an expert only one or two of a prompt's tokens picked is computed by the CPU, or copied to the GPU too where the CPU would end last. On with `NEMO_STEP`; it matters for short messages.
 - `NEMO_KV_SLOTS=0`, with `NEMO_STEP`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
-- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none: the prompt's, and the last two of an answer, one every 128 generated tokens.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none: the prompt's, and the last two of an answer, one every 128 generated tokens. A new one takes the place of the one whose loss costs least, not of the oldest; the one at the end of the turn's prompt stays.
