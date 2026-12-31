@@ -92,7 +92,7 @@ It isn't measured with the current engine yet: the tables of 2026-12-11 are in t
 
 Unsloth's UD-IQ2_XS runs too: 76 GB, with 39.4 GB of experts. A pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
 
-It reads pictures with its own image encoder, unsloth's `mmproj-F16.gguf` (0.9 GB), which the setup downloads with any quant of the model; `--no-vision` leaves it out. Run the setup again to add it to a model already set up. Not measured on a GPU yet.
+It reads pictures with its own image encoder, unsloth's `mmproj-F16.gguf` (0.9 GB), which the setup downloads with any quant of the model; `--no-vision` leaves it out. Run the setup again to add it to a model already set up. The encoder reads pictures for it on the CPU; the model's answers about them haven't been tried on a GPU yet.
 
 ## When a new model comes out
 
