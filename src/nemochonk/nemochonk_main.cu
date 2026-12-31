@@ -28,6 +28,7 @@
 #include "strata/moe/cpu_lane.hpp"
 #include "strata/moe/file_read.hpp"
 #include "strata/moe/incoming.hpp"
+#include "strata/moe/lent_ram.hpp"
 #include "strata/moe/group_launch.cuh"
 #include "strata/moe/prompt_split.hpp"
 #include "strata/moe/read_ahead.hpp"
@@ -956,7 +957,7 @@ struct Engine : RowBufs {
     }
     // expert e's two ranges of the file, to be read ahead: none where expert_store.inc's RAM has it
     void in_file(const Layer& l, int e, std::vector<std::pair<const void*, size_t>>& r) const {
-        if (in_ram(l, e)) return;
+        if (ram_has(l, e)) return;
         r.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         r.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
@@ -1006,6 +1007,7 @@ struct Engine : RowBufs {
         while (gpf_started < gpf_n) {
             ++gpf_started;
             std::thread([this] {
+                if (store.lend) strata::moe::LentRam::reads_go_first();
                 for (;;) {
                     std::pair<const void*, size_t> x;
                     {
@@ -1062,7 +1064,7 @@ struct Engine : RowBufs {
             if (pf_whole[j]) continue;
             const Layer& m = L[j];
             std::vector<char> want(n_expert, 1);
-            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end() && !in_ram(m, e);
+            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end() && !ram_has(m, e);
             std::vector<strata::moe::ByteRange> r;
             strata::moe::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, 8, r);
             pf_whole[j] = 1;
@@ -3582,8 +3584,8 @@ struct Engine : RowBufs {
             std::vector<char> want(n_expert, 0);
             int picked = 0;
             for (int e = 0; e < n_expert; ++e) picked += !by[e].empty();
-            for (const auto& c : copied) want[c.first] = !in_ram(l, c.first);
-            for (const auto& c : cpu) want[c.first] = !in_ram(l, c.first);
+            for (const auto& c : copied) want[c.first] = !ram_has(l, c.first);
+            for (const auto& c : cpu) want[c.first] = !ram_has(l, c.first);
             prefetch_picks(l, li, want);
             prefetch_ahead(li, picked);
             if (store.filling > 0 && T < 1024 && tok.nth[li] >= 0)
@@ -4334,6 +4336,7 @@ struct Engine : RowBufs {
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
         pass_at = p;
+        store_age(T);
         laps.n = 0;
         laps.lane = 0;
         laps.cached = laps.copied = laps.pinned = laps.cpu = laps.rows = 0;
@@ -4478,6 +4481,7 @@ struct Engine : RowBufs {
         if (p + T > max_ctx) die("past --max-context");
         kv_fit(p + T);
         pass_at = p;
+        store_age(T);
         if (T <= GRAPH_T && (freq_gen += T) >= freq_half) {
             freq_gen = 0;
             freq_fade(1);

@@ -315,11 +315,11 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
 endif()
 
 # ---- moe_read_ahead_test, moe_prompt_groups_test, moe_prompt_split_test, moe_layer_split_test, moe_incoming_test,
-# moe_answer_slot_test
+# moe_answer_slot_test, moe_lent_ram_test
 # The engines' shared parts (include/strata/moe/): what a prompt asks of the file ahead of use, and how the cache forgets
 # a prompt; a prompt's experts cut into launches; which of them the CPU computes (two engines' ways); a written token's experts
-# read from the file; the checkpoints an answer leaves.  Host code only.
-foreach(_t read_ahead prompt_groups prompt_split layer_split incoming answer_slot)
+# read from the file; the checkpoints an answer leaves; RAM the system may take back.  Host code only.
+foreach(_t read_ahead prompt_groups prompt_split layer_split incoming answer_slot lent_ram)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe/${_t}_test.cpp")
     add_executable(moe_${_t}_test EXCLUDE_FROM_ALL tests/moe/${_t}_test.cpp)
     target_include_directories(moe_${_t}_test PRIVATE include)
