@@ -32,7 +32,7 @@ console.log(JSON.stringify({
   heads: cut(`**Plan**\\n\\n${A}\\n\\n2. **Checks**\\n\\n${B}`),
   turns: cut(`${L} Wait, that is wrong. ${B}`), early: cut(`${A} Wait, that is wrong.`), waiter: cut(`${L} Waiters come next.`),
   italian: cut(`${L} Aspetta, non torna. ${B}`),
-  wall: cut(wall).map((x) => x.length), unclosed: cut("```\\n" + `x = 1\\n\\n`.repeat(2000)).length,
+  wall: cut(wall).map((x) => x.length), unclosed: cut("```\\n" + `x = 1\\n\\n`.repeat(2000)).map((x) => x.length),
   open: s.cutSteps(`${A}\\n\\n`).steps.length,
   grown: [grown(list), grown(code), grown(wall), grown(`${L} Wait, no. ${L}\\n\\n**B**\\n\\n${L}`)],
   titles: ["## The plan\\nmore", "**Plan the `parser`**", "- Sort them first. Then walk.", "Hmm. Is it sorted? No."].map(s.titleOf),
@@ -77,7 +77,7 @@ class Steps(unittest.TestCase):
     def test_a_wall_of_text_is_cut_at_its_sentences(self):
         self.assertGreater(len(self.r["wall"]), 2)
         self.assertTrue(all(1200 <= n < 1300 for n in self.r["wall"][:-1]), self.r["wall"])
-        self.assertEqual(self.r["unclosed"], 3)      # (14,000 characters of a code block nobody closed)
+        self.assertTrue(4800 <= max(self.r["unclosed"]) < 4820)      # (14,000 characters of a code block nobody closed)
 
     def test_the_same_steps_as_it_is_written(self):
         self.assertEqual(self.r["grown"], [True] * 4)
