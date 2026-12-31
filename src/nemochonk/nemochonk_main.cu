@@ -4955,7 +4955,8 @@ struct Engine : RowBufs {
     // chat also comes back after a restart or another model
     strata::platform::ChatFormat chat_fmt;
     std::vector<std::pair<__half*, int>> chat_rows;    // (a stream's array and its row's width)
-    enum : uint32_t { CHAT_STATE = 1, CHAT_PEND = 2 };  // (a checkpoint's buf; the MTP head's pending rows)
+    // (an ordinary checkpoint's buf; the MTP head's pending rows; a prefix checkpoint's buf)
+    enum : uint32_t { CHAT_STATE = 1, CHAT_PEND = 2, CHAT_PREFIX = 3 };
     static constexpr int CHAT_GAIN = 512;              // (tokens a file must save over what the engine holds)
     bool chat_init(const std::string& model) {
         if (ckpt_n() < 4 || ckpts.empty() || strata::platform::chat_dir().empty()) return false;
@@ -5006,7 +5007,7 @@ struct Engine : RowBufs {
         in.ids.assign(toks.begin(), toks.end());
         std::list<std::vector<uint8_t>> pend;
         for (const Ckpt* k : of) {
-            in.parts.push_back({k->pos, CHAT_STATE, ckpt_floats * 4, k->buf});
+            in.parts.push_back({k->pos, k->prefix ? CHAT_PREFIX : CHAT_STATE, ckpt_floats * 4, k->buf});
             pend.push_back(chat_pend(*k));
             if (!pend.back().empty()) in.parts.push_back({k->pos, CHAT_PEND, pend.back().size(), pend.back().data()});
         }
@@ -5018,8 +5019,23 @@ struct Engine : RowBufs {
         in.max_bytes = max_bytes;
         return strata::platform::chat_save(path, chat_fmt, in, out, err);
     }
-    // the file's conversation into the caches, which hold its first `from` tokens already: its rows, its checkpoints as
-    // ordinary ones, the states where it ends.  False: the caches hold no conversation (reset() comes next)
+    // where a checkpoint of the file goes, one at position p of toks: the same one, an empty one, for a prefix one the
+    // lowest of another conversation, then the lowest.  `put`: the ones this load filled
+    Ckpt* chat_slot(bool prefix, int p, const std::vector<int32_t>& toks, const std::vector<const Ckpt*>& put) {
+        const auto rank = [&](const Ckpt& k) {
+            const bool ours = !k.prefix || (k.toks.size() <= toks.size() && std::equal(k.toks.begin(), k.toks.end(), toks.begin()));
+            return k.pos == p && ours ? 0 : k.pos <= 0 ? 1 : !ours ? 2 : 3;
+        };
+        Ckpt* c = nullptr;
+        for (Ckpt& k : ckpts) {
+            if (k.prefix != prefix || std::find(put.begin(), put.end(), &k) != put.end()) continue;
+            if (c == nullptr || std::pair(rank(k), k.pos) < std::pair(rank(*c), c->pos)) c = &k;
+        }
+        return c;
+    }
+    // the file's conversation into the caches, which hold its first `from` tokens already: its rows, its checkpoints each
+    // as its kind (a prefix one stays one: the next save looks for them), the states where it ends.  False: the caches
+    // hold no conversation (reset() comes next)
     bool chat_load(strata::platform::ChatFile& f, int from, std::string& err) {
         const int n = (int) f.ids().size();
         kv_hold = n;
@@ -5035,16 +5051,18 @@ struct Engine : RowBufs {
         }
         for (Ckpt& k : ckpts) if (!k.prefix && k.pos > from) k.pos = -1;   // (the conversation's that was here)
         Ckpt* c = nullptr;
+        std::vector<const Ckpt*> put;
         for (size_t i = 0; i < f.parts().size(); ++i) {
             const strata::platform::ChatPart& p = f.parts()[i];
-            if (p.what == CHAT_STATE) {
+            if (p.what == CHAT_STATE || p.what == CHAT_PREFIX) {
                 if (p.bytes != ckpt_floats * 4 || p.tokens < 1 || p.tokens > n) { err = "its states' size differs"; return false; }
-                c = nullptr;   // (one of the same position gives way, or the lowest)
-                for (Ckpt& k : ckpts)
-                    if (!k.prefix && (c == nullptr || k.pos == p.tokens || (c->pos != p.tokens && k.pos < c->pos))) c = &k;
+                c = chat_slot(p.what == CHAT_PREFIX, (int) p.tokens, f.ids(), put);
+                if (c == nullptr) continue;
+                put.push_back(c);
                 c->pos = -1;
                 c->pend_n = 0;
                 if (!f.part(i, c->buf, err)) return false;
+                if (c->prefix) c->toks.assign(f.ids().begin(), f.ids().begin() + p.tokens);
                 c->pos = (int) p.tokens;
             } else if (p.what == CHAT_PEND && c != nullptr && c->pos == p.tokens) {
                 std::vector<uint8_t> v((size_t) p.bytes);
@@ -5682,7 +5700,7 @@ int main(int argc, char** argv) {
                 size_t agree = 0, at = 0, kept = 0;
                 while (agree < have.size() && agree < keys.size() && have[agree] == keys[agree]) ++agree;
                 for (const strata::platform::ChatPart& p : f.parts())
-                    if (p.what == Engine::CHAT_STATE && (size_t) p.tokens <= std::min(agree, ids.size() - 1))
+                    if (p.what != Engine::CHAT_PEND && (size_t) p.tokens <= std::min(agree, ids.size() - 1))
                         at = std::max(at, (size_t) p.tokens);
                 if (at >= least) {
                     while (kept < ctx_ids.size() && kept < have.size() && ctx_ids[kept] == have[kept]) ++kept;
@@ -5698,6 +5716,9 @@ int main(int argc, char** argv) {
                         ctx_ids.clear();   // (the caches are in between)
                         same = 0;
                     }
+                } else if (at < (size_t) Engine::CHAT_GAIN) {
+                    std::fprintf(stderr, "nemochonk: this conversation's file is not used: the prompt parts from its %zu tokens at "
+                                 "%zu, and goes on from %zu there\n", have.size(), agree, at);
                 }
             } else if (!why.empty()) {
                 std::fprintf(stderr, "nemochonk: this conversation's file is not used: %s\n", why.c_str());
