@@ -7,7 +7,8 @@ import {canCompact, chatInstructions, compactChat, exportChat, focusInput, newCh
 import {loadApp, loadThinkBudget, loadUpdate, zimReady} from "./server.js";
 import {MS, loadModels, loadOrUnload, openModelSheet, tuneRunning} from "./models.js";
 import {canNotify} from "./notify.js";
-import {previewOpen, togglePreview} from "./preview.js";
+import {noteOpen, previewOpen, togglePreview} from "./preview.js";
+import {canNote, toggleNote} from "./worknote.js";
 import {openSettings, setSide, showView} from "./sidebar.js";
 import {setTurbo} from "./turbo.js";
 
@@ -41,6 +42,7 @@ const SETTINGS = [
   ["Mantissa's instructions", "instr", "edit", "system prompt built-in"],
   ["Chat names", "instr", "chat", "titles automatic"],
   ["Files", "instr", "folder", "copies folder"],
+  ["Work note", "instr", "clipboard-list", "long jobs goal done failed compact memory"],
   ["Let the model search the web", "tools", "globe", "internet browse"],
   ["Search service", "tools", "search", "tavily brave exa web key", null, "Web search"],
   ["Offline library", "tools", "book", "zim kiwix wikipedia"],
@@ -102,6 +104,7 @@ function actions() {
     here && canCompact(c) && ["Compact this chat", "The model continues from a summary.", "compact", "summary context", () => compactChat(c)],
     S.view === "chat" && ["Instructions for this chat", "The model reads them first.", "notebook-pen", "system prompt", () => chatInstructions(c)],
     here && !isPhone() && [previewOpen() ? "Hide the Preview" : "Show the Preview", "Pages and pictures beside the chat.", "panel-right", "", togglePreview],
+    here && canNote(c) && [noteOpen() ? "Hide the work note" : "Show the work note", "What the model keeps of a long job.", "clipboard-list", "goal done failed memory", toggleNote],
     ...LEVELS.filter((l) => l.id !== level).map((l) => [`Set thinking to ${l.name}`, "For this chat.", "thinking", "level reasoning effort", () => setThinking(l.id)]),
     ["Switch model", "Open Models.", "swap", "change download", () => showView("models")],
     live.state === "unloaded" ? ["Load the model", "Ready for your next message.", "play", "memory", () => power("load")]

@@ -19,7 +19,8 @@ import {loadTurbo} from "./turbo.js";
 import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
-import {PreviewPane, previewOpen} from "./preview.js";
+import {PreviewPane, noteOpen, previewOpen} from "./preview.js";
+import {WorkNotePane} from "./worknote.js";
 import {ModelsPage} from "./models.js";
 import {BenchmarkPage} from "./benchmark.js";
 import {notifyClicked} from "./notify.js";
@@ -40,11 +41,11 @@ function App() {
   });
   const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>`
     : S.view === "benchmark" ? html`<${BenchmarkPage}/>` : html`<${ChatPage}/>`;
-  const preview = S.view === "chat" && previewOpen();
-  return html`<div class=${`shell${preview ? " shell--pv" : ""}`}>
+  const preview = S.view === "chat" && previewOpen(), note = S.view === "chat" && noteOpen();
+  return html`<div class=${`shell${preview || note ? " shell--pv" : ""}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : html`<${Rail}/>`}
     ${phone ? null : page}
-    ${preview ? html`<${PreviewPane}/>` : null}
+    ${preview ? html`<${PreviewPane}/>` : note ? html`<${WorkNotePane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     <${UpdateCard}/>

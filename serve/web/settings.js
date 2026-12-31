@@ -460,6 +460,9 @@ function Instructions() {
         onChange=${(v) => notes({notes_ask: v})}/><//>
     <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
       <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//>
+    <${Row} icon="clipboard-list" label="Work note" sub="In a long job the model notes what must outlast a compacted chat.">
+      <${Switch} label="Work note" on=${P.files !== false && P.work_note !== false} disabled=${P.files === false}
+        onChange=${(v) => notes({work_note: v})}/><//>
     <${Row} icon="edit" label="Chat names" sub="The model names each chat after its first answer.">
       <${Switch} label="Chat names" on=${P.chat_names !== false} onChange=${(v) => savePrefs({chat_names: v})}/><//><//>`;
 }

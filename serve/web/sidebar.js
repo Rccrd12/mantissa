@@ -8,6 +8,8 @@ import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFol
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {findCommands, knowSettings} from "./commands.js";
 import {shownText} from "./choices-core.js";
+import {hasNote, toggleNote} from "./worknote.js";
+import {noteOpen} from "./preview.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
@@ -70,6 +72,8 @@ export function ChatMenuItems({c, close}) {
     <${MenuSep}/>
     <${MenuItem} icon="edit" label="Rename" onClick=${run(() => renameChat(c))}/>
     <${MenuItem} icon="notebook-pen" label="Instructions" onClick=${run(() => chatInstructions(c))}/>
+    ${c === S.current && S.view === "chat" && hasNote(c) ? html`<${MenuItem} icon="clipboard-list" label=${noteOpen() ? "Hide the work note" : "Work note"}
+      onClick=${run(() => { S.drawer = false; toggleNote(); })}/>` : null}
     ${canCompact(c) ? html`<${MenuItem} icon="compact" label="Compact the chat" onClick=${run(() => compactChat(c))}/>` : null}
     <${MenuItem} icon="download" label="Export as Markdown" onClick=${run(() => exportChat(c))}/>
     <${MenuItem} icon="trash" label="Delete" danger onClick=${run(() => deleteChat(c))}/>`;

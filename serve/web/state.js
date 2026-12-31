@@ -42,6 +42,7 @@ export const S = {
   waits: [],                // chats whose last question waits for the answer in another chat (chats.js nextWaiting)
   sending: null,            // the chat whose question goes in a moment (its folder put back first: chats.js send)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
+  worknote: null,           // {chat, at}: the work note open beside its chat (worknote.js)
   ctx: {tokens: null, approx: false, why: ""},
 };
 
