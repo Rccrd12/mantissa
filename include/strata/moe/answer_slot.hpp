@@ -14,9 +14,9 @@ inline constexpr int kAnswerCheckpoints = 2;
 // The one a new checkpoint at position p takes the place of.  pos: where each is, 0 or less for a free one.  keep: the
 // ones that stay (as many as pos).  A free one goes first, then the one whose loss costs least: a prompt that parts
 // between it and the next one would go back to the one before, so the tokens read again times the room it could part in,
-// over how far back that is (a chat changes near its end more often than far back; `near`: from there on it counts the
+// over how far back that is (a chat changes near its end more often than far back; `close_by`: from there on it counts the
 // same).  So they thin out going back, and a prompt that parts far back still finds one.  -1: they all stay
-inline int spare_slot(const std::vector<int>& pos, const std::vector<char>& keep, int p, int near = 128) {
+inline int spare_slot(const std::vector<int>& pos, const std::vector<char>& keep, int p, int close_by = 128) {
     int end = p, best = -1;
     for (int q : pos) end = std::max(end, q);
     double least = 0;
@@ -32,7 +32,7 @@ inline int spare_slot(const std::vector<int>& pos, const std::vector<char>& keep
             else if (q < at) before = std::max(before, q);
             else if (after == at || q < after) after = q;
         }
-        const double cost = (double) (at - before) * (after - at) / (end - at + near);
+        const double cost = (double) (at - before) * (after - at) / (end - at + close_by);
         if (best < 0 || cost < least || (cost == least && at < pos[(size_t) best])) {
             best = i;
             least = cost;
