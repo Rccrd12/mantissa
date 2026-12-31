@@ -155,6 +155,30 @@ class Calibrate(unittest.TestCase):
             found += res["settings"].get("--pcie-frac") == "0.35"
         self.assertGreaterEqual(found, 18)
 
+    def test_a_warm_cache_favours_neither_side(self):
+        # the second to answer a prompt is 20% faster, its experts being in VRAM already (an RTX 3070): three prompts
+        # gave two of the three to one side, and "it must win every round" kept a real 10% about 1 time in 50
+        import random
+
+        class Warm(FakeEngine):
+            was = None
+
+            def generate(self, ids, max_new, sampling, cancel):
+                yield from super().generate(ids, max_new, sampling, cancel)
+                rate = (1.2 if self.was == ids else 1.0) * self.dice.gauss(1.0, 0.03)
+                self.was = ids
+                self.last["decode_ms"] /= rate
+
+        def kept(gain, seed):
+            Warm.dice = random.Random(seed)
+            return CAL.measure(BASE, [[1], [2], [3]], lambda a: Warm(a, lambda f, w: 50.0 * (gain if f == 0.75 else 1.0),
+                               info_workers=2), say=lambda *_: None, budget_s=None)["settings"].get("--pcie-frac")
+        self.assertGreaterEqual(sum(kept(1.1, i) == "0.75" for i in range(20)), 18)
+        self.assertLessEqual(sum(kept(1.0, i) is not None for i in range(20)), 2)
+
+    def test_a_prompt_that_failed_once_is_left_out(self):
+        self.assertEqual(CAL.as_one([4.0, 9.0, 5.0], [9.0, 0.0, 5.0]), [6.0, 0.0, 5.0])
+
     def test_out_of_time_keeps_defaults(self):
         # a clock that jumps a minute per reading: the budget runs out in the sweep, nothing is kept, workers not run
         t = [0.0]

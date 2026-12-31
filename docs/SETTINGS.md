@@ -122,7 +122,8 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 
 In a container with fewer CPUs than the computer, every engine counts only the container's.
 
-Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
+Each value is measured beside the default, prompt by prompt, in both orders: the second to answer the same prompt can be
+20% faster, because its experts are in VRAM already. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. The defaults' side runs as the engine runs for you, its own PCIe share
 included. A number of CPU threads needs a start of the engine, and two starts can differ by 10%: the best one is started
 and measured again, the default after it, which takes about a minute more. One that does not start is left out, and the

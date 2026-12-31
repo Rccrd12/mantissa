@@ -7,6 +7,13 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Tune for this PC keeps the gains it used to throw away on some cards.** The second to answer the same question finds its
+experts in VRAM already, 20% faster on an RTX 3070, and that decided the final check instead of the setting being tried. Each
+question is now asked in both orders and the two count as one. In a simulation of such a card, a PCIe share that is really
+10% faster is kept in 77 to 99% of the tunings, where it was in 1 to 5%. It takes about half a minute more.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
