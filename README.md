@@ -158,7 +158,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 ## How it works
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and gives VRAM back when the desktop needs it.
-* **The CPU computes the experts that miss.** It works beside the GPU, and on an RTX 50 a share of the misses crosses PCIe to the GPU instead.
+* **The CPU computes the experts that miss.** It works beside the GPU, and on an RTX 30 or 50 a share of the misses crosses PCIe to the GPU instead.
 * **Drafting that doesn't change the answer.** A drafter proposes several tokens and the model checks them all in one step. On Qwen4 you can choose between [two drafters](docs/models/qwen4-35b-a3b.md#drafting): the MTP, the default, is ahead on prose and chat, and DFlash 2 on maths and long JSON.
 * **Long contexts on small cards.** The KV cache takes memory only as the conversation grows, and most of it can sit in RAM.
 

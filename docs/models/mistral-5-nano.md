@@ -36,7 +36,7 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 - The file is close to the RAM's size: 17 to 22 GB were free before each start, and both engines read part of the experts from the SSD during an answer.
 - llama.cpp's CPU share, 0.95, is the best one found for `UD-IQ2_XXS` and wasn't searched again for this file.
 
-**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27, with a 64K context, MTP and answers of 200 tokens. `Gyro-S`: before, the path the other cards still run, and the new one took turns, means of two runs each; the texts of 4K and more were read once by each, three hours apart.
+**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27, with a 64K context, MTP and answers of 200 tokens. `Gyro-S`: before, the path the RTX 20 and 40 still run, and the new one took turns, means of two runs each; the texts of 4K and more were read once by each, three hours apart.
 
 | `Gyro-S` | First word, before | First word, 2.2.0 | Writing, before | Writing, 2.2.0 |
 |---|---:|---:|---:|---:|
@@ -60,7 +60,7 @@ With unsloth's `UD-IQ2_XXS`, six questions of 34 to 60 tokens and answers of 256
 | Writing after an 8,000-token prompt | **58** | 28 |
 | Reading that prompt | **1,944** | 442 |
 
-Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower. The cards before the RTX 50 run the engine of 24 December, about half as fast: its figures are in [the archive](../../bench/archive/other-figures.md#docsmodelsmistral-5-nanomd). The other files aren't measured with the current engine yet.
+Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower. The RTX 20 and 40 run the engine of 24 December, about half as fast: its figures are in [the archive](../../bench/archive/other-figures.md#docsmodelsmistral-5-nanomd). The other files aren't measured with the current engine yet.
 
 AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Check a new quant with `llama-perplexity` before trusting it.
 
@@ -180,12 +180,12 @@ The setup turns it on, and Drafting on the Models page turns it off. By hand it 
 
 The engine reads a few environment variables, through the config's `env`:
 
-- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; the setup writes 8, the best on the laptop (6 P-cores and 8 E-cores).
+- `--cpu-threads N` in the config's `args`, CPU threads on the Models page: the CPU lane's threads. By default the engine picks them: the P-cores and a quarter of the E-cores on a hybrid CPU, 8 on the laptop (6 P-cores and 8 E-cores), where 8 was the fastest; one a core on the others. Only the laptop's were measured, and Tune for this PC finds the best on yours. `NEMO_CPU_THREADS` does the same through `env`, except for `8` and `12`, which older setups wrote on every PC: the server drops them.
 - `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, the fastest on the laptop.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts, with a perplexity 1.2-1.6% higher on code and technical prose. The config sets it; with `4` it is about 9% higher.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
-- `NEMO_STEP=0` or `1`: a written token as a fixed list of CUDA graphs, the experts picked on the GPU, so the host is only asked for the experts the card doesn't hold. On by default with an RTX 50, the only cards it was run on; `1` tries it on the others. It needs the CPU lane, and kernels for the quant's expert types; without them the log says why and a token goes a launch at a time, as before. The settings below that say "with `NEMO_STEP`" follow it.
+- `NEMO_STEP=0` or `1`: a written token as a fixed list of CUDA graphs, the experts picked on the GPU, so the host is only asked for the experts the card doesn't hold. On by default with an RTX 30 or 50, the cards it was run on; `1` tries it on the others. It needs the CPU lane, and kernels for the quant's expert types; without them the log says why and a token goes a launch at a time, as before. The settings below that say "with `NEMO_STEP`" follow it.
 - `NEMO_LINK=0`, `auto` or `1` to `100`, with `NEMO_STEP`: experts the card doesn't hold wait in RAM, and the GPU brings some of them in by itself while the CPU computes the others; the share of each layer follows whichever ends last (a number fixes it, in percent). On by default (`auto`) where there are 4 GB of RAM to take.
 - `NEMO_LINK_GB`: the RAM those experts take. By default what they need, as long as a sixth of the PC's RAM, 3 GB at least, is left free. Windows lets the GPU have half of the RAM: what is asked for past it is ordinary RAM, which only the CPU reads. Experts that fit in neither come from the disk; `NEMO_DIRECT=1` reads them past the system's file cache, slower on the laptop: 68.0 tok/s against 79.5 with `GSQ-RCO`.
 - `NEMO_LINK_FREE`: with less than this many GB of RAM free, 1.5 by default, some of it goes back to the other programs, while the model writes and between two requests, and is taken again when they are done with it. `0`: never. `NEMO_LINK_CHECK=1` holds some of these experts against the file after every step, for a test.

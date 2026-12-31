@@ -44,6 +44,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))       # (setup.py)
+import pc_fit  # noqa: E402
 import pick_path  # noqa: E402
 from setup_bridge import Bridge, curl_meter, describe  # noqa: E402
 
@@ -699,8 +700,10 @@ def added_model(v: dict, q: dict) -> dict:
     local = bool(v.get("path"))
     extra = float(same.get("extra_gb") or 0) if same else 0.0    # (what comes with it: a drafter, an image encoder)
     size = float(v.get("size_gb") or 0) + (0 if local else extra)
+    pc = q.get("pc") or {}
+    short = pc and v.get("experts_gib") and pc_fit.warning(v["family"], float(v.get("size_gb") or 0), pc["ram_gib"], pc["vram_gb"], v["experts_gib"])
     return {"id": "add", "label": v["name"], "note": None, "measure": False, "on_pc": local,
-            "about": " ".join(v.get("notes") or []), "warnings": list(v.get("warnings") or []),
+            "about": " ".join(v.get("notes") or []), "warnings": [*(v.get("warnings") or []), *([short] if short else [])],
             "quants": [{"id": v["source"], "label": v.get("quant") or Path(v["path"]).name, "size_gb": size,
                         "left_gb": extra if local else round(size, 1), "need_gb": round((extra if local else size) + 1, 1),
                         "sub": "" if local else v["repo"].replace("/", "--"), "note": None, "about": "",

@@ -602,6 +602,22 @@ class OtherQuantsTest(unittest.TestCase):
                 got = [m["id"] for m in model_pull.catalog(self.root, cfg, [120], other_sizes={}) if m["recommended"]]
                 self.assertEqual(got, want)
 
+    def test_a_file_too_big_for_the_pc_is_said_before_the_download(self):
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        card = lambda gb, i=0, unified=False: {"index": i, "vram_gb": gb, "arch": 86, "unified_memory": unified}   # noqa: E731
+        for ram, gpus, cfg, drive, want in ((31.6, [card(8.0)], None, "nvme", None),
+                                            (15.7, [card(8.0)], None, "nvme", "Slower on this PC: it needs 32 GB of RAM."),
+                                            (15.7, [card(8.0)], None, "hdd", "Much slower on this PC: it needs 32 GB of RAM, or an NVMe SSD."),
+                                            (15.7, [card(24.0), card(8.0, 1)], {"gpu": [1]}, "", "Slower on this PC: it needs 32 GB of RAM."),
+                                            (15.7, [], None, "", None), (15.7, [card(15.7, 0, True)], None, "", None)):
+            with self.subTest(ram=ram, gpus=gpus, drive=drive), mock.patch.object(mantissa, "mem_gb", return_value=(ram, ram)), \
+                    mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
+                    mock.patch.object(model_pull.pc_fit, "drive_kind", return_value=drive):
+                self.assertEqual(model_pull.short_of("qwen", 21.0, self.root, cfg, 19.9), want)
+                warns = {m["id"]: m["warn"] for m in model_pull.catalog(self.root, cfg, [86], other_sizes={})}
+                self.assertEqual(warns["qwen4-35b-q4_k_xl"], want)
+
     def test_inkling_where_its_engine_and_gpu_are(self):
         """Inkling 2 Mini: a model of its own (not under Qwen4's quants), offered with its engine and an RTX 30 on."""
         exe = self.root / "mantissa-ik2"

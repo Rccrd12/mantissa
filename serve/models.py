@@ -10,6 +10,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
+  Mistral 5 Nano (mantissa-nemochonk, the same): cpu_threads; its other settings through env
   a model on llama.cpp: llama_settings.KEYS (tools/)
 A model with an engine of its own can run on llama.cpp instead (tools/engine_choice.py): the settings are then those of
 llama.cpp, and its own engine's wait as they are.
@@ -57,7 +58,7 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
 LLAMA_KEYS = ("context", "images", "gpus", "env", *llama_settings.KEYS)   # (images: its "vision" is the mmproj alone, llama.cpp runs it)
-MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
+MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft", "cpu_threads")   # (mantissa-nemochonk: the others through env)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -325,7 +326,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=bool(cfg.get("vision")), **llama_settings.read(args))
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
-        out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
+        out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none",
+                   cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if engine(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
         out.update(images=bool(cfg.get("vision")), cache_gb=_float(flag(args, "--cache-gb")),
@@ -497,6 +499,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         else:
             out.pop("env", None)
     elif fam == "mistral5":
+        v = _num(s, "cpu_threads", 1, 256, "CPU threads")   # (with 0 it has no CPU lane, and its MTP needs one)
+        args = set_flag(args, "--cpu-threads", v) if v is not None else drop_flag(args, "--cpu-threads")
         args = _mtp_switch(out, args, s.get("draft") or "none", can)
     elif fam == "gemma4":
         # (mantissa-gemma4: empty, the engine's own - its expert cache from the free VRAM, its chunk, half the CPU's

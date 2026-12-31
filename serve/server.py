@@ -2455,6 +2455,12 @@ def engine_takes_vision(exe: str) -> bool:
     return "--vision" in engine_help(exe)
 
 
+def engine_takes_threads(cfg: dict) -> bool:
+    """Whether this mantissa-nemochonk picks its CPU threads from the CPU and takes --cpu-threads (its --help lists it): one
+    from before stops at the flag, and takes 6 threads on a Core Ultra 9 285H where 8 are the fastest."""
+    return "--cpu-threads" in engine_help(str(cfg.get("exe") or ""))
+
+
 def engine_checks_arch(exe: str) -> bool:
     """Whether this mantissa-gemma4 says when its architecture is not one it was checked on (INFO arch_checked=, its
     PPL command): then the server loads such a model with --arch-untested and checks it itself (serve/arch_check.py)."""
@@ -2485,6 +2491,8 @@ def engine_args(cfg: dict) -> list[str]:
     # (Service.check_arch; "arch_check": false in the config loads it unchecked)
     if is_gemma4_engine(cfg) and "--arch-untested" not in args and engine_checks_arch(str(cfg["exe"])):
         args.append("--arch-untested")
+    if is_nemochonk_engine(cfg) and "--cpu-threads" in args and not engine_takes_threads(cfg):
+        args = models.drop_flag(args, "--cpu-threads")
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
@@ -2507,6 +2515,10 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
+# the CPU threads an older setup wrote into every Mistral 5 Nano config, whatever the CPU: the engine now picks them
+MISTRAL5_OLD_THREADS = ("8", "12")
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -2516,7 +2528,10 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries, under BOTH names: env_in left the config with the
     # older STRATA_ one, and some of the engines' settings are read by their MANTISSA_ name alone (issue #686)
-    mantissa_names.export_env(env, cfg.get("env"))
+    own = dict(cfg.get("env") or {})
+    if is_nemochonk_engine(cfg) and str(own.get("NEMO_CPU_THREADS")) in MISTRAL5_OLD_THREADS and engine_takes_threads(cfg):
+        del own["NEMO_CPU_THREADS"]
+    mantissa_names.export_env(env, own)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -4138,13 +4153,13 @@ class Service:
         cfg = models.read(p)
         if not offers_tuning(cfg) or (cfg.get("installer") or {}).get("no_auto_tune"):
             return False
-        if not int((getattr(self.engine, "info", None) or {}).get("cpu_lane") or 0):   # (every expert in VRAM)
+        if not misses_experts(getattr(self.engine, "info", None) or {}):
             return False
         said = self._offers_put_off().get(p.name) or {}
         if said.get("times", 0) >= TUNE_OFFERS or time.time() - said.get("at", 0) < TUNE_OFFER_AGAIN_S:
             return False
         import calibrate as CAL
-        return CAL.at_defaults([str(a) for a in cfg.get("args") or []], "gemma4") and self.tune_estimate() is not None \
+        return CAL.at_defaults([str(a) for a in cfg.get("args") or []], models.engine(cfg)) and self.tune_estimate() is not None \
             and self._tuned() is None
 
     def _offers_put_off(self) -> dict:
@@ -4239,7 +4254,7 @@ class Service:
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
         cfg = engine_choice.running(models.read(p))
         fam = models.engine(cfg) if cfg else ""
-        if not cfg or fam not in TUNED_FAMILIES:
+        if not cfg or fam not in TUNED_FAMILIES or (fam == "mistral5" and not engine_takes_threads(cfg)):
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
         self.benchmark.stop()
@@ -4641,6 +4656,11 @@ class Service:
             why = model_pull.engine_missing(out.get("family")) if out.get("ok") else None
             if why:                                      # (a release without its engine, a GPU it doesn't run on)
                 out = dict(out, ok=False, problems=[why])
+            short = out.get("ok") and out.get("experts_gib") and model_pull.short_of(
+                out["family"], out.get("size_gb"), self.models_root(),
+                models.read(Path(self.config_path)) if self.config_path else None, out["experts_gib"])
+            if short:
+                out = dict(out, warnings=[*out["warnings"], short])
             self.looked[out["source"]] = out
             while len(self.looked) > 32:
                 self.looked.pop(next(iter(self.looked)))
@@ -6774,7 +6794,7 @@ llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
 
 
 TUNING_BUSY = "Mantissa is tuning this model; wait for it to finish, or cancel it, then try again"
-TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "llama")
+TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "mistral5", "llama")
 AUTO_TUNE_S = 300                       # a tuning that starts by itself: past this the rest stays at its defaults
 AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
 AUTO_TUNE_GPU_BUSY = 25                 # ... and the GPU's load (%) that says another program is using it
@@ -6790,9 +6810,24 @@ def auto_tune_on() -> bool:
 
 
 def offers_tuning(cfg: dict | None) -> bool:
-    """Whether the card offers this model's tuning: where missing experts are computed (the CPU lane or the GPU) is much
-    faster or slower with the quant and the PC."""
-    return bool(cfg) and models.engine(cfg) == "gemma4"
+    """Whether the card offers this model's tuning: where missing experts are computed (the CPU or the GPU) is much faster
+    or slower with the quant and the PC.  Qwen4's engine settles it by itself on an RTX 50, and with the MTP on an RTX 30
+    (generate.cpp's link_default); on the CPU alone on others."""
+    if not cfg:
+        return False
+    if models.engine(cfg) == "qwen":
+        mine = models.gpus_of(cfg)                      # (none named: every GPU)
+        own = [g["arch"] for g in model_pull._nvidia_gpus() if not mine or g["index"] in mine]
+        shares = {86} if not models.flag(cfg.get("args") or [], "--dflash2") else set()
+        return bool(own) and max(own) < 120 and max(own) not in shares
+    return models.engine(cfg) == "gemma4"
+
+
+def misses_experts(info: dict) -> bool:
+    """Whether the running engine left experts out of the VRAM, by its INFO: with every one in it a tuning finds nothing."""
+    if info.get("engine_kind") == "qwen":
+        return models._int(info.get("vram_slots"), 0) < models._int(info.get("experts"), 0)
+    return bool(models._int(info.get("cpu_lane"), 0))
 
 
 class LlamaService(Service):

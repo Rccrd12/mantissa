@@ -4,7 +4,8 @@ Reports and pull requests are welcome. These are what helps most.
 
 ## A speed report or a new machine
 
-Open an issue with:
+Open a [speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml): the form asks for what
+Help's Copy report gives, for any model. More than that helps too:
 
 - **`./mantissa.sh --bench`** (the server stopped) **then `./mantissa.sh --report`**, and attach `mantissa-report.txt`. Windows:
   `START-MANTISSA.bat --bench` / `--report`. The report includes the bench results.
@@ -26,6 +27,9 @@ Name your version (`VERSION`, or the commit). Say what you measured and what you
 Every tok/s figure names its quant beside it: in the sentence, the table's header or row, the chart's title or row
 ("Qwen4-35B-A3B GSQ-RCO IQ3_XXS: 70 tok/s"). Two speeds on different quants are not comparable, and a speed without its
 quant says nothing.
+
+**A rented RTX 30 or 40:** `bash .github/gpu-older-cards.sh` on a Linux machine sets up the models, tries the faster paths
+that are on by default only for an RTX 50, checks their answers and writes a `summary.md` to send. About two hours.
 
 ## A bug
 

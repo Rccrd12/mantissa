@@ -1,86 +1,78 @@
-name: Speed report (Inkling 2 Mini)
-description: Share how fast Inkling 2 Mini runs on your GPU, especially 12 and 16 GB cards
-title: "Speed report: <GPU> <VRAM>"
+name: Speed report
+description: How fast a model runs on your PC, slow or fast
+title: "Speed report: <model> on <GPU>"
 labels: ["speed-report"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing. Numbers from cards we haven't measured (real 12 and 16 GB cards, desktop GPUs) help the most, and a slow result is as useful as a fast one.
+        Thanks for testing. Mantissa is tuned on one laptop, an RTX 5070 with 8 GB, so numbers from any other PC help: RTX 20, 30 and 40 cards and Ryzen CPUs most of all. A slow result is as useful as a fast one.
 
-        **Windows installer or zip:** run `START-MANTISSA-IK2.bat --bench` and paste the contents of the `bench-result.txt` it writes into the first box below (it already holds the GPU, CPU, driver and the engine's lines).
-
-        **Built from source:** run the engine once with a 5,500-token prompt, a 131K context and 512 tokens to write, as in [Your own machine](https://github.com/Rccrd12/mantissa/blob/main/bench/inkling2-mini/README.md#4-your-own-machine):
-
-        ```
-        mantissa-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --tokens @prompt-5500.txt --gen 512
-        ```
-
-        Close anything else that uses the GPU first, and on a laptop plug it in. If you also ran llama.cpp, Ollama or another engine on the same file, please add those numbers too.
+        1. Plug a laptop in and close what else uses the GPU.
+        2. In Mantissa, open **Help** and press **Copy report**. Paste it into the first box: it holds your hardware, your setup and the last speeds, and never your API key.
+        3. If you can, close Mantissa and run `START-MANTISSA.bat --bench` in its folder (Linux: `./mantissa.sh --bench`). It takes a few minutes and writes `mantissa-bench.txt`: paste that too.
   - type: textarea
-    id: bench
+    id: report
     attributes:
-      label: bench-result.txt (Windows `--bench`)
-      description: Paste it here if you used `--bench`; then fill in only the required fields below (GPU, CPU, OS, install).
+      label: Your report
+      description: What Copy report gave you, or the `mantissa-report.txt` that `--report` writes.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and quant
+      description: Two speeds on different quants don't compare.
+      placeholder: Qwen4 35B A3B, UD-Q4_K_XL
+    validations:
+      required: true
   - type: input
     id: gpu
     attributes:
       label: GPU and VRAM
-      placeholder: RTX 4070 Ti Super 16 GB (desktop)
+      placeholder: RTX 3060 12 GB, desktop
     validations:
       required: true
   - type: input
     id: cpu
     attributes:
       label: CPU and RAM
-      placeholder: Ryzen 7 7700X, 64 GB DDR5
+      placeholder: Ryzen 7 5700X, 64 GB DDR4
     validations:
       required: true
   - type: input
-    id: os
+    id: speed
     attributes:
-      label: OS, NVIDIA driver and CUDA version
-      placeholder: Windows 11, driver 590.12, CUDA 13.1
+      label: Speed you see
+      description: Tokens per second while it writes, from the Monitor or under an answer.
+      placeholder: 42 tok/s on code, 38 on prose
     validations:
       required: true
   - type: dropdown
-    id: install
+    id: tuned
     attributes:
-      label: How you installed it
+      label: Tune for this PC
+      description: On the Models page, in the running model's settings.
       options:
-        - Built from source
-        - Windows zip / Setup.exe from Releases
-        - Other
+        - Not run
+        - Run, it kept something
+        - Run, it kept nothing
     validations:
       required: true
-  - type: input
-    id: context
-    attributes:
-      label: Context and prompt length
-      placeholder: 131072 context, 5,500-token prompt
-  - type: input
-    id: prefill
-    attributes:
-      label: Prompt reading (tok/s)
-      description: The engine's `prompt:` line.
-  - type: input
-    id: decode
-    attributes:
-      label: Decode (tok/s)
-      description: The engine's `generation:` line.
   - type: textarea
-    id: auto
+    id: bench
     attributes:
-      label: The `plug and play` line
-      description: What the engine printed at load about what it picked.
+      label: mantissa-bench.txt
+      description: What `--bench` wrote, if you ran it.
       render: text
   - type: textarea
     id: other
     attributes:
-      label: Other engines on the same machine (optional)
-      description: Engine, version, quant, settings, prompt and decode tok/s.
+      label: llama.cpp or another engine on the same PC
+      description: Its version, the quant, the command and the tok/s, if you have them.
   - type: textarea
     id: notes
     attributes:
       label: Anything else
-      description: Monitor plugged into the NVIDIA GPU? Other programs open? Errors or warnings in the log?
+      description: A monitor plugged into the NVIDIA GPU, other programs open, stutters, warnings.

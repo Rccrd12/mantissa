@@ -1,25 +1,37 @@
 # A job on the GPU runner (a self-hosted runner labelled gpu, such as a rented card): .github/gpu-job.sh from the pushed
 # commit, whatever the work in progress needs measured on a real card.  Only on a push to a claude/ branch whose commit
-# message holds [gpu-run], or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
+# message holds [gpu-run] (or [gpu-run older], .github/gpu-older-cards.sh alone), or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
 name: gpu-run
 
 on:
   workflow_dispatch:
     inputs:
       parts:
-        description: "the parts of .github/gpu-job.sh to run (comma-separated; all)"
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40, resume, stop-check or stop"
         default: all
       files:
         description: "quants part: other GGUF files of the repository to try, space-separated"
         default: ""
       list:
-        description: "hflist part: Hugging Face repos (owner/repo or owner/repo/folder), space-separated"
+        description: "hflist part: Hugging Face repos (owner/repo or owner/repo/folder), space-separated; older part: mistral qwen moe inkling"
+        default: ""
+      vram_gb:
+        description: "older part: the card used as one of this much VRAM"
+        default: ""
+      cores:
+        description: "older part: only this many of the CPU's cores"
+        default: ""
+      offline:
+        description: "older part: 1 for only the models already on the machine"
+        default: ""
+      tune_ref:
+        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures; resume part: a branch whose Mistral engine is compared"
         default: ""
       qwen_quant:
         description: "qwen part: the --qwen-quant key to set up and bench"
         default: ""
       variants:
-        description: "speed part: the engine flag sets to compare, |-separated (--flag=value)"
+        description: "speed part: the engine flag sets to compare, |-separated (--flag=value); older part: the arms, |-separated"
         default: ""
   push:
     branches: ["claude/**"]
@@ -32,17 +44,21 @@ permissions:
 
 jobs:
   run:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]') || contains(github.event.head_commit.message, '[gpu-run older]')
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - name: The job
         env:
-          PARTS: ${{ github.event.inputs.parts || 'all' }}
+          PARTS: ${{ github.event.inputs.parts || (contains(github.event.head_commit.message, '[gpu-run older]') && 'older') || 'all' }}
           VARIANTS: ${{ github.event.inputs.variants }}
           FILES: ${{ github.event.inputs.files }}
           LIST: ${{ github.event.inputs.list }}
+          VRAM_CAP_GB: ${{ github.event.inputs.vram_gb }}
+          CORES: ${{ github.event.inputs.cores }}
+          OFFLINE: ${{ github.event.inputs.offline }}
+          TUNE_REF: ${{ github.event.inputs.tune_ref }}
           QWEN_QUANT: ${{ github.event.inputs.qwen_quant }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"

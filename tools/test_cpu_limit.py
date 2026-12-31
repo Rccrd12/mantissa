@@ -34,6 +34,17 @@ class Quota(unittest.TestCase):
         self.assertEqual(self.quota(groups, cpu__cfs_quota_us="-1\n", cpu__cfs_period_us="100000\n"), 0)
 
 
+class Stopped(unittest.TestCase):
+    def test_both_versions(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(CL.stopped_s(d), 0.0)
+            (Path(d) / "cpu").mkdir()
+            (Path(d) / "cpu" / "cpu.stat").write_text("nr_periods 9\nnr_throttled 3\nthrottled_time 2500000000\n")
+            self.assertEqual(CL.stopped_s(d), 2.5)
+            (Path(d) / "cpu.stat").write_text("usage_usec 5\nnr_throttled 3\nthrottled_usec 1500000\n")
+            self.assertEqual(CL.stopped_s(d), 1.5)
+
+
 class Threads(unittest.TestCase):
     def test_threads(self):
         for name, machine, allowed, cores, quota, cpus, threads in (

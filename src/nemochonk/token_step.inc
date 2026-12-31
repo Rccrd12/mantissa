@@ -19,7 +19,7 @@
 // what each layer finds.  An expert admitted to the cache is copied into its slot on another stream, and joins the table
 // at the first step after its copy is done.
 //
-//   NEMO_STEP=0/1        this path off or on (on with an RTX 50, the cards it was run on, where the file and the CPU can:
+//   NEMO_STEP=0/1        this path off or on (on with an RTX 30 or 50, the cards it was run on, where the file and the CPU can:
 //                        step_start)
 //   NEMO_SPLIT=0/1       with NEMO_LINK, the cached experts before the mixer and those it brings in after it (on), or all after
 //   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
@@ -62,7 +62,7 @@
         float *sc = nullptr, *po = nullptr, *pm = nullptr;         // the attention's scratch, a row each
         size_t sc_row = 0;
         int* idx = nullptr;
-        std::vector<cudaGraphExec_t> graphs[5][2];                 // [rows][the attention reads the indexer's positions only]
+        std::vector<cudaGraphExec_t> graphs[5][2][2];              // [rows][the attention reads the indexer's positions only][every_score]
         unsigned seq = 0;
         // the host's copy of the table, and the expert each slot is in it for
         std::vector<int> where, key, touched;
@@ -90,11 +90,12 @@
         d = (P*) q;
     }
     bool step_on = false;
-    int cuda_major() const {
-        int d = 0, major = 0;
+    int cuda_cc() const {   // (86: an RTX 30, 89: 40, 120: 50)
+        int d = 0, major = 0, minor = 0;
         CK(cudaGetDevice(&d));
         CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d));
-        return major;
+        CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d));
+        return major * 10 + minor;
     }
     // what this model or this PC has that the graphs can't take, nullptr: nothing.  ffe: each layer's experts' width, 0: none
     const char* step_lacks(const std::vector<int>& ffe) {
@@ -117,7 +118,9 @@
         return nullptr;
     }
     void step_start(const std::vector<int>& ffe) {
-        const bool ran = cuda_major() == 12;
+        // (an RTX 3070 on 15 CPUs of an EPYC 7302P, 2026-12-31: 86.4 tok/s, 45.3 a launch at a time, the same answers)
+        const int cc = cuda_cc();
+        const bool ran = cc / 10 == 12 || cc == 86;
         if (!env_on("NEMO_STEP", ran)) return;
         const char* why = step_lacks(ffe);
         step_on = !why;
@@ -239,7 +242,7 @@
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        nemo::trunk_init(cuda_major() >= 9 && env_on("NEMO_PDL", true));
+        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true));
         CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
         CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;
@@ -442,7 +445,7 @@
     }
     void tok_capture(int T, bool sel) {
         const double t0 = now_s();
-        auto& gs = tok.graphs[T][sel];
+        auto& gs = tok.graphs[T][sel][every_score];
         size_t nodes = 0;
         CK(cudaStreamSynchronize(s));
         if (!tok.slot_at) {
@@ -666,7 +669,7 @@
         };
         store.writing = true;
         const bool sel = p + T > idx_top_k;
-        auto& gs = tok.graphs[T][sel];
+        auto& gs = tok.graphs[T][sel][every_score];
         if (gs.empty()) tok_capture(T, sel);
         auto& tl = tok.t[T];
         if (++tl.seen == 3) tl = {}, tl.seen = 3;

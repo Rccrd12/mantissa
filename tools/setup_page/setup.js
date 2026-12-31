@@ -402,7 +402,7 @@ function drawChoices(q) {
     form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q); clearAdd();
   });
   $("model-about").textContent = m.about || "";
-  $("model-warn").replaceChildren(...(m.warnings || []).concat(qu.warning || []).map((w) => h("li", {}, w)));
+  $("model-warn").replaceChildren(...[...(m.warnings || []), ...(qu.warnings || [])].map((w) => h("li", {}, w)));
   $("row-quant").hidden = m.quants.length < 2;
   dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
   $("quant-about").textContent = "A larger quant answers a little better, and takes more space and memory.";

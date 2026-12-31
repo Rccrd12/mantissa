@@ -319,6 +319,27 @@ class CalibrateInkling(unittest.TestCase):
         self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(12)) + 1)
 
 
+class CalibrateMistral(unittest.TestCase):
+    def test_threads(self):
+        """Mistral 5 Nano: its CPU threads alone, from the count its engine picked (INFO cpu_threads)."""
+        starts, best = [], next(n for n in CAL.worker_candidates(8) if n != 8)
+
+        class Fake(FakeInkling):
+            def __init__(self, args, speed, starts):
+                super().__init__(["--threads", CAL.arg_value(args, "--cpu-threads") or "8"], speed, [])
+                self.info = {"engine_kind": "mistral5", "cpu_threads": self.threads}
+                starts.append(list(args))
+
+        base = ["--model", "m.gguf", "--mtp", "mtp.gguf"]
+        res = CAL.measure(base + ["--cpu-threads", "3"], [[1], [2], [3]],
+                          lambda a: Fake(a, lambda t: 40.0 if t == best else 35.0, starts), say=lambda *_: None, family="mistral5")
+        self.assertEqual(res["settings"], {"--cpu-threads": str(best)})
+        self.assertIsNone(CAL.arg_value(starts[0], "--cpu-threads"))
+        self.assertEqual(CAL.apply(base, res["settings"], "mistral5"), base + ["--cpu-threads", str(best)])
+        self.assertFalse(CAL.at_defaults(base + ["--cpu-threads", "6"], "mistral5"))
+        self.assertEqual(CAL.estimate_s("mistral5", 40, 10), CAL.estimate_s("ik2", 40, 10))
+
+
 class SetupIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

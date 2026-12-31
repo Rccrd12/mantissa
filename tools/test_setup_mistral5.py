@@ -183,7 +183,7 @@ class SetUp(unittest.TestCase):
             self.assertEqual(json.loads(self.run_setup("mistral-5-nano-iq2_xxs")[0].read_text())["args"], args)   # (set up again: still there)
 
     def test_set_up_again(self):
-        # the pass the setup wrote before (2048) becomes today's; a value of the user's stays
+        # what the setup wrote before (a pass of 2048, 8 or 12 threads on every CPU) goes; a value of the user's stays
         cfg_path, _ = self.run_setup()
         cfg = json.loads(cfg_path.read_text())
         for old, now in (("2048", mantissa.MISTRAL5_ENV["NEMO_BATCH"]), ("4096", "4096")):
@@ -192,6 +192,20 @@ class SetUp(unittest.TestCase):
             shutil.rmtree(self.d / "models")
             env = json.loads(self.run_setup()[0].read_text())["env"]
             self.assertEqual((env["NEMO_BATCH"], env["NEMO_CPU_THREADS"]), (now, "6"))
+        for old in ("8", "12"):
+            cfg["env"] = {**mantissa.MISTRAL5_ENV, "NEMO_CPU_THREADS": old}
+            cfg["args"] = [*cfg["args"][:4], "--cpu-threads", "5"]      # (Tune for this PC's: kept)
+            cfg_path.write_text(json.dumps(cfg))
+            shutil.rmtree(self.d / "models")
+            again = json.loads(self.run_setup()[0].read_text())
+            self.assertEqual(again["env"], mantissa.MISTRAL5_ENV)
+            self.assertEqual(again["args"][4:6], ["--cpu-threads", "5"])
+
+    def test_a_pc_too_small_is_told_before_the_download(self):
+        with patch.object(mantissa, "mem_gb", return_value=(15.7, 10.0)), patch.object(mantissa.PF, "drive_kind", return_value="hdd"), \
+                patch.object(mantissa, "warn") as warn:
+            self.run_setup()
+        self.assertIn("Much slower on this PC: it needs 32 GB of RAM, or an NVMe SSD.", [c.args[0] for c in warn.call_args_list])
 
     def test_ista_beside_the_default(self):
         """A config of its own beside the default's, with the MTP head and the tokenizer they share."""
