@@ -27,6 +27,7 @@ FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (L
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
 CPU_WEIGHTS = "--cpu-weights"           # Mantissa's own flag: every layer on the GPU but this many MiB of weights (on_cpu)
 TUNED = (CPU_WEIGHTS, "--fit-target", "--ubatch-size")   # what a tuning sets that takes VRAM (LlamaEngine.restart)
+DRAFTING = ("--spec-type", "--spec-draft-n-max", "--spec-draft-model")
 # the types a CPU computes at the most bytes a second: no codebook to look up
 QUICK_ON_CPU = {"Q2_0", "Q2_K", "Q3_K", "IQ4_XS", "Q4_K", "Q4_0", "Q5_K", "Q6_K", "Q8_0"}
 OVERFLOW = "exceed_context_size_error"
@@ -178,13 +179,14 @@ class LlamaEngine:
     def restart(self):
         """Start llama-server and wait until the model is loaded; RuntimeError, with its last words, when it ends first.
         An image encoder it cannot load does not keep the model from running: it starts without, text only.  Nor do the
-        settings of a tuning (TUNED), measured with more VRAM free than now: out of memory, it starts without them."""
+        settings of a tuning (TUNED), measured with more VRAM free than now: out of memory, it starts without them.  Nor
+        does a drafter that does not go with the model, or with this llama.cpp: it starts without drafting."""
         if self.proc is not None and self.proc.poll() not in (None, 0) and self._out_of_memory():
-            self._untuned()
+            self._untuned() or self._undrafted()
         try:
             self._start()
         except RuntimeError:
-            if self._out_of_memory() and self._untuned():
+            if self._out_of_memory() and self._untuned() or self._undrafted():
                 return self.restart()
             if not self.pictures or not re.search(r"mmproj|mtmd|clip|projector", self._log_tail(), re.I):
                 raise
@@ -197,20 +199,26 @@ class LlamaEngine:
     def _out_of_memory(self) -> bool:
         return bool(re.search(r"out of memory|unable to allocate|failed to allocate", self._log_tail(), re.I))
 
-    def _untuned(self) -> bool:
-        """The tuning's settings that take VRAM left out until Mantissa starts again; False: there were none."""
+    def _without(self, options: tuple, why: str) -> bool:
+        """These options left out until Mantissa starts again; False: there were none."""
         exe, args, *more = self.spawn
         kept, i = list(args), 0
         while i < len(kept):
-            if kept[i] in TUNED:
+            if kept[i] in options:
                 del kept[i:i + 2]
             else:
                 i += 1
         if not self.lenient or kept == list(args):
             return False
-        print("[mantissa] less GPU memory is free than when this model was tuned: llama.cpp chooses for itself now", flush=True)
+        print(f"[mantissa] {why}", flush=True)
         self.spawn = (exe, kept, *more)
         return True
+
+    def _untuned(self) -> bool:
+        return self._without(TUNED, "less GPU memory is free than when this model was tuned: llama.cpp chooses for itself now")
+
+    def _undrafted(self) -> bool:
+        return self._without(DRAFTING, f"llama.cpp did not run with drafting ({self.last_error()}): it starts without")
 
     def _start(self):
         if self.proc is not None:
@@ -307,7 +315,7 @@ class LlamaEngine:
 
     def last_error(self) -> str:
         """Why it ended, in its log's own words: out of memory first, else the first error line of the last lines."""
-        lines = [ln.strip() for ln in self._log_tail().splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in self._log_tail().splitlines() if ln.strip() and "this warning is normal" not in ln]
         for want in (r"out of memory|unable to allocate|failed to allocate|failed to fit", r"unknown model architecture",
                      r"\berror\b|failed|GGML_ASSERT|exception"):
             hit = next((ln for ln in lines if re.search(want, ln, re.I)), None)

@@ -1,6 +1,7 @@
 """Tune llama.cpp for this PC (tools/calibrate.py's run, for a model that runs on llama.cpp).
 
-Nothing here changes what the model writes, only how fast: what goes on the GPU (llama.cpp's --fit-target, or for a dense
+Nothing here changes what the model writes, only how fast: whether it drafts (on by default, for a model that has a
+drafter: the text decides what it gains, the PC what each try costs), what goes on the GPU (llama.cpp's --fit-target, or for a dense
 model larger than the VRAM the weights serve/llamacpp.py's on_cpu picks for the CPU), the CPU threads for the layers left on the CPU, and the tokens it reads at once.  Each of them is a start option,
 so each value is a start of llama-server, with the same prompts every time.  llama.cpp's own choices come first and
 again at the end: a value is kept only when it wins against both, so a PC that warms up or slows down keeps the defaults.
@@ -14,11 +15,12 @@ import time
 
 import calibrate as CAL
 
+SPEC, OFF = "--spec-type", "none"
 PLACE, FIT, THREADS, UBATCH = "--cpu-weights", "--fit-target", "--threads", "--ubatch-size"
 OWN_FIT = 1024                      # llama.cpp's own
 PLACE_FREE = 384                    # MiB kept free when Mantissa places the weights
 FIT_TARGETS = (512, 256)            # MiB of VRAM kept free (llama.cpp's own: 1024)
-WRITERS = (PLACE, FIT, THREADS)     # what makes the answers faster; UBATCH is for the prompts
+WRITERS = (SPEC, PLACE, FIT, THREADS)   # what makes the answers faster; UBATCH is for the prompts
 UBATCHES = (1024, 2048)             # tokens read at once (llama.cpp's own: 512)
 MIN_READ_GAIN = 0.10                # reading must be this much faster for a larger batch, which takes VRAM
 MAX_WRITE_LOSS = 0.02               # ... with the answers no slower than this
@@ -69,13 +71,15 @@ def words(seed: int, n: int) -> str:
 
 class Bench:
     """The measurements, the same for every start: the first start's speed decides how long they are."""
-    def __init__(self):
+    def __init__(self, sampling: dict | None = None):
         self.n_write = self.n_read = None
+        # (a drafter guesses fewer of the words a model picks at its own temperature than of the likeliest ones)
+        self.sampling = {"temperature": 0, "seed": 1, **{k: v for k, v in (sampling or {}).items()
+                                                         if k in ("temperature", "top_p", "top_k", "min_p") and v is not None}}
 
-    @staticmethod
-    def ask(eng, prompt, n: int) -> dict:
-        return eng.ask("/completion", {"prompt": prompt, "n_predict": n, "temperature": 0, "ignore_eos": True,
-                                       "cache_prompt": False})["timings"]
+    def ask(self, eng, prompt, n: int) -> dict:
+        return eng.ask("/completion", {"prompt": prompt, "n_predict": n, "ignore_eos": True, "cache_prompt": False,
+                                       **self.sampling})["timings"]
 
     def run(self, eng) -> Run:
         log = eng.start_log()
@@ -99,16 +103,17 @@ class Bench:
 
 
 def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_progress=None,
-            cancel: threading.Event | None = None, clock=time.monotonic) -> dict:
+            cancel: threading.Event | None = None, clock=time.monotonic, drafting=(), sampling: dict | None = None) -> dict:
     """calibrate.run's result for llama.cpp.  `start_engine(args)` returns a serve.llamacpp.LlamaEngine, not
-    started yet."""
+    started yet.  `args` don't draft; `drafting`: the options that do, the default, when the model has a drafter.  The
+    answers are then written with `sampling`, the model's own."""
     t0 = clock()
     cancel = cancel or threading.Event()
     base = CAL.apply(args, {}, "llama")
-    bench, took, tried = Bench(), [], []
+    bench, took, tried = Bench(sampling if drafting else None), [], []
     steps = CAL.initial_steps("llama")
     seen = {"baseline_tok_s": None, "best_tok_s": None, "best_gain": 1.0, "best_label": None, "current_tok_s": None}
-    todo = [1 + len(FIT_TARGETS) + 2 + len(UBATCHES) + 2]   # (the starts still to come, for the time left)
+    todo = [1 + bool(drafting) + len(FIT_TARGETS) + 2 + len(UBATCHES) + 2]   # (the starts still to come, for the time left)
 
     def step(sid):
         return next(s for s in steps if s["id"] == sid)
@@ -139,12 +144,13 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
         if cancel.is_set():
             raise CAL.Cancelled()
 
-    def run(settings: dict) -> Run | None:
-        """The engine started with `settings` and measured; None when it did not run with them."""
+    def run(settings: dict, must: bool = False) -> Run | None:
+        """The engine started with `settings` and measured; None when it did not run with them (`must`: its error)."""
         stop_if_cancelled()
         a, eng, over = clock(), None, threading.Event()
         try:
-            eng = start_engine(CAL.apply(base, settings, "llama"))
+            drafts = [] if settings.get(SPEC) == OFF else list(drafting)
+            eng = start_engine(CAL.apply(base, {k: v for k, v in settings.items() if k != SPEC}, "llama") + drafts)
 
             def watch(eng=eng):                             # (a cancel does not wait for the load or the answer)
                 while not over.wait(0.2):
@@ -159,9 +165,9 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
             r = bench.run(eng)
         except (RuntimeError, OSError, KeyError, ValueError) as e:
             stop_if_cancelled()
-            if not settings:
+            if must:
                 raise
-            say(f"    {named(settings)}: llama.cpp did not run with it ({e})")
+            say(f"    {named(settings) or 'drafting'}: llama.cpp did not run with it ({e})")
             r = None
         finally:
             over.set()
@@ -181,7 +187,10 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
         return budget_s is not None and clock() - t0 + 3 * statistics.mean(took) > budget_s
 
     def named(settings: dict) -> str:
-        return ", ".join(f"{CAL.LABELS[f]} {v}" for f, v in settings.items())
+        return ", ".join(said(f, v) for f, v in settings.items())
+
+    def said(flag, v) -> str:
+        return "Drafting off" if flag == SPEC else f"{CAL.LABELS[flag]} {v}"
 
     report = {"tried": tried, "confirm": None, "out_of_time": False}
 
@@ -194,10 +203,10 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
                 report["out_of_time"] = True
                 todo[0] = max(0, todo[0] - (len(values) - i))
                 break
-            step(sid).update(detail=f"{CAL.LABELS[flag]} {v}", sub_frac=i / len(values))
+            step(sid).update(detail=said(flag, v), sub_frac=i / len(values))
             emit()
             r = run({**chosen, flag: str(v)})
-            tried.append({"what": f"{CAL.LABELS[flag]} {v}" + (", reading" if shown == "read" else ""),
+            tried.append({"what": said(flag, v) + (", reading" if shown == "read" else ""),
                           "gain": round(CAL.gain(CAL.ratios(getattr(before[sid], shown), getattr(r, shown))), 3) if r else None})
             if r is not None and better(r, best):
                 best, chosen, won = r, {**chosen, flag: str(v)}, v
@@ -207,7 +216,8 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
             elif flag == THREADS and r is not None and writes_faster(best, r):
                 todo[0] = max(0, todo[0] - (len(values) - i - 1))
                 break                                       # (slower already: fewer still would be too)
-        end(sid, f"Best: {won}" if won is not None else "Default fastest", positive=won is not None)
+        end(sid, (f"Best: {won}" if flag != SPEC else "Faster without") if won is not None else "Default fastest",
+            positive=won is not None)
 
     def writes_faster(new, old):
         return CAL.gain(CAL.ratios(old.write, new.write)) > 1 + CAL.MIN_GAIN
@@ -219,19 +229,30 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
     say("  Loading the model for the measurements ...")
     end("prep", "Done")
     begin("baseline", LOADING)
-    base_run = best = run({})
-    chosen, before = {}, {}
+    base_run = best = run({}, must=not drafting)
+    # (its drafter doesn't run with the model, or with this llama.cpp: off, and everything measured without)
+    fixed = {SPEC: OFF} if base_run is None else {}
+    if fixed:
+        base_run = best = run(fixed, must=True)
+    chosen, before = dict(fixed), {}
     seen["baseline_tok_s"] = seen["best_tok_s"] = round(base_run.tok_s, 1)
     end("baseline", f"{base_run.tok_s:.1f} tok/s")
+
+    begin("drafting")
+    before["drafting"] = best
+    if drafting and not fixed:
+        try_values("drafting", SPEC, [OFF], writes_faster, "write")
+    else:
+        end("drafting", "Its drafter does not run" if fixed else "No drafter for this model", state="skip")
 
     # a dense model that does not fit: every layer on the GPU, and what is too much computed by the CPU.  (With images on
     # the encoder's room is in what was too much already.)
     images = "--mmproj" in args
-    place = base_run.over - (0 if images else OWN_FIT - PLACE_FREE)
-    if base_run.whole or base_run.over <= 0 or place <= 0 or not can_place(args, place):
+    place = best.over - (0 if images else OWN_FIT - PLACE_FREE)
+    if best.whole or best.over <= 0 or place <= 0 or not can_place(args, place):
         place = 0
     # with an image encoder the VRAM kept free is as small as it can be (llamacpp.FIT_TARGET_MIB)
-    fits = () if base_run.whole or not base_run.gpu or images else FIT_TARGETS
+    fits = () if best.whole or not best.gpu or images else FIT_TARGETS
     todo[0] += bool(place) - (len(FIT_TARGETS) - len(fits))
     begin("fit")
     before["fit"] = best
@@ -243,7 +264,7 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
     elif place:
         pass
     else:
-        end("fit", "The whole model is on the GPU" if base_run.whole else "Already the least" if base_run.gpu else "No GPU",
+        end("fit", "The whole model is on the GPU" if best.whole else "Already the least" if best.gpu else "No GPU",
             state="skip")
 
     threads = [] if best.whole or not best.threads else thread_values(best.threads)
@@ -266,11 +287,11 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
         end("ubatch", "The VRAM holds weights instead" if PLACE in chosen else "Skipped", state="skip")
 
     write_gain, last = 1.0, base_run
-    if chosen:
+    if chosen != fixed:
         begin("confirm", named(chosen))
         todo[0] = 2
         again = run(chosen)                                 # (the best then the defaults: they began the other way round)
-        last = run({}) or base_run
+        last = run(fixed) or base_run
         rounds = [(base_run, best), (last, again)] if again else []
         w = [x for a, b in rounds for x in CAL.ratios(a.write, b.write)]
         r = [x for a, b in rounds for x in CAL.ratios(a.read, b.read)]
@@ -280,22 +301,23 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
                 kept.pop(f, None)
         if not (CAL.sure_gain(r, MIN_READ_GAIN) and CAL.gain(w) >= 1 - MAX_WRITE_LOSS):
             kept.pop(UBATCH, None)
+        kept.update(fixed)
         # (a larger batch chosen with more layers on the GPU was not measured without them)
         if UBATCH in kept and len(kept) != len(chosen):
-            kept = {}
-        write_only = any(f in chosen for f in WRITERS)
-        report["confirm"] = {"what": named(chosen), "kept": bool(kept),
+            kept = dict(fixed)
+        write_only = any(f in chosen and f not in fixed for f in WRITERS)
+        report["confirm"] = {"what": named(chosen), "kept": kept != fixed,
                              "rounds": [round(CAL.gain(CAL.ratios(a.write, b.write) if write_only else
                                                        CAL.ratios(a.read, b.read)), 3) for a, b in rounds]}
-        if any(f in kept for f in WRITERS):
+        if any(f in kept and f not in fixed for f in WRITERS):
             write_gain = CAL.gain(w)
         if UBATCH in kept:
             report["read_tok_s"], report["read_gain"] = round(statistics.median(again.read)), round(CAL.gain(r), 3)
         chosen = kept
-        end("confirm", "Kept" if kept else "Not kept", positive=bool(kept))
+        end("confirm", "Kept" if kept != fixed else "Not kept", positive=kept != fixed)
     else:
         end("confirm", "Nothing to confirm", state="skip")
-    speed = again.tok_s if chosen else last.tok_s
+    speed = again.tok_s if chosen != fixed else last.tok_s
     report.update(seconds=round(clock() - t0), tok_s=round(speed, 1), gain=round(write_gain, 3),
                   default_tok_s=round(speed / write_gain, 1))
     stop_if_cancelled()

@@ -8,7 +8,7 @@ field for is in "more", the text field: it goes to llama-server as it is written
   cpu_threads    --threads
   prefill_chunk  --ubatch-size
   kv             --cache-type-k, --cache-type-v    "fp16", "q8_0" or "q4_0"
-  draft          --spec-type draft-mtp             "mtp" or "none"
+  draft          --spec-type                       "mtp" or "dflash" (what the model drafts with: the default), or "none"
 """
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ NUMBERS = {"reserve_mib": ("--fit-target", 0, 1048576, "VRAM kept free"),
            "prefill_chunk": ("--ubatch-size", 16, 65536, "Prompt batch")}
 KV = {"fp16": "f16", "q8_0": "q8_0", "q4_0": "q4_0"}
 KV_FLAGS = ("--cache-type-k", "--cache-type-v")
-TOKENS = "--spec-draft-n-max"
 KEYS = (*NUMBERS, "kv", "draft", "more")
 PLACED = "--cpu-weights"                        # a tuning's (serve/llamacpp.py): kept, and not one of llama-server's
 SHORT = {"-fitt": "--fit-target", "-t": "--threads", "-ub": "--ubatch-size", "-ctk": "--cache-type-k",
@@ -60,8 +59,9 @@ def _whole(v):
     return int(v) if re.fullmatch(r"\d{1,9}", str(v or "")) else None
 
 
-def read(args) -> dict:
-    """The settings (KEYS) of a config's arguments; None: llama.cpp's own choice."""
+def read(args, drafts: str | None = None) -> dict:
+    """The settings (KEYS) of a config's arguments; None: llama.cpp's own choice.  drafts: what the model drafts with
+    (engine_choice.drafts_with)."""
     args = EC.without(_long(args), "--model", "--max-context", PLACED)
     out = {}
     for key, (name, *_) in NUMBERS.items():
@@ -72,9 +72,13 @@ def read(args) -> dict:
     out["kv"] = next((n for n, t in KV.items() if k == v == t), None)   # (None: a pair of its own, left in "more")
     if out["kv"]:
         args = EC.without(args, *KV_FLAGS)
-    out["draft"] = "mtp" if EC.value(args, EC.MTP[0]) == EC.MTP[1] else "none"
-    if out["draft"] == "mtp":
-        args = EC.without(args, EC.MTP[0], *([TOKENS] if EC.value(args, TOKENS) == str(EC.MTP_TOKENS) else []))
+    spec = EC.value(args, EC.SPEC)
+    ours = spec in (None, EC.SPEC_OFF, *EC.SPEC_TYPES.values())         # (another one, written by hand, stays in "more")
+    out["draft"] = drafts if drafts and ours and spec != EC.SPEC_OFF else "none"
+    if ours:
+        args = EC.without(args, EC.SPEC)
+    if drafts and EC.value(args, EC.TOKENS) == str(EC.DRAFT_TOKENS[drafts]):
+        args = EC.without(args, EC.TOKENS)
     out["more"] = EC.join_options(args)
     return out
 
@@ -92,9 +96,9 @@ def _checked(args: list) -> list:
     return args
 
 
-def write(args, s: dict, before: dict, can_draft: bool, number) -> list:
+def write(args, s: dict, before: dict, drafts: str | None, number) -> list:
     """The arguments with the settings `s`; `before`: what they were (read()).  An option typed in "more" counts over its
-    field, unless the field is what changed.  number(settings, key, low, high, name): the page's check of a number."""
+    field, unless the field is what changed.  drafts: as in read().  number(settings, key, low, high, name): the page's check of a number."""
     if all(s.get(k) == before.get(k) for k in KEYS):
         return [str(a) for a in args]
     try:
@@ -120,10 +124,10 @@ def write(args, s: dict, before: dict, can_draft: bool, number) -> list:
     if kv and kv != "fp16" and not any(EC.value(more, f) for f in KV_FLAGS):
         out += [x for f in KV_FLAGS for x in (f, KV[kv])]
     draft = s.get("draft") or "none"
-    if draft not in ("mtp", "none") or (draft == "mtp" and not can_draft):
-        raise ValueError("Drafting: llama.cpp can't draft with this model" if draft == "mtp" else "Drafting: MTP or off")
+    if draft not in ("none", drafts):
+        raise ValueError("Drafting: llama.cpp can't draft with this model" if not drafts else f"Drafting: {drafts} or none")
     if draft != before.get("draft"):
-        more = EC.without(more, EC.MTP[0], TOKENS)
-    if draft == "mtp" and EC.value(more, EC.MTP[0]) is None:
-        out += [*EC.MTP, *([] if EC.value(more, TOKENS) else [TOKENS, str(EC.MTP_TOKENS)])]
+        more = EC.without(more, EC.SPEC, EC.TOKENS, *([EC.DRAFTER] if draft == "none" else []))
+    if draft == "none" and drafts and EC.value(more, EC.SPEC) is None:
+        out += [EC.SPEC, EC.SPEC_OFF]
     return out + more

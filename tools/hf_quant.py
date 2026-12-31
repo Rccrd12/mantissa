@@ -43,7 +43,8 @@ QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP
                       r"[A-Z]{2,5}\d_[A-Z0-9_]+))$", re.IGNORECASE)
 SHARD_RE = GI.SHARD_RE
 # not a model's quant, whatever its name: a projector, a drafter, an importance matrix
-NOT_A_QUANT = ("mmproj", "mtp", "dspark", "imatrix")
+NOT_A_QUANT = ("mmproj", "mtp", "dspark", "dflash", "imatrix")
+DRAFTER_FOLDERS = ("mtp", "dspark", "dflash")
 
 
 def token() -> str | None:
@@ -126,9 +127,9 @@ def tree(repo: str, sha: str, opener=None) -> list[dict]:
 def quant_of(path: str) -> str | None:
     """A file's quant: its folder for a file in one (unsloth's shards: UD-Q4_K_XL/...-00001-of-00002.gguf), else the
     end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj), a drafter (mtp*, the
-    MTP/ folder, Inkling's DSpark: dspark*, dspark/) or no match."""
+    MTP/ folder, DSpark's and DFlash's the same way) or no match."""
     name = path.rsplit("/", 1)[-1]
-    if name.lower().startswith(NOT_A_QUANT) or path.lower().startswith(("mtp/", "dspark/", "ngram/")):
+    if name.lower().startswith(NOT_A_QUANT) or path.lower().split("/")[0] in (*DRAFTER_FOLDERS, "ngram") and "/" in path:
         return None                                   # (a projector, a drafter, an n-gram table: not a quant of the model)
     if "/" in path:
         return path.rsplit("/", 1)[0].rsplit("/", 1)[-1]

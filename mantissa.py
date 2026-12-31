@@ -295,7 +295,7 @@ GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the M
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 INKLING_STEPS_IMAGES = {**INKLING_STEPS, 6: "Download", 7: "Download"}   # (7: the image encoder; 6, seconds, not a line
 # of its own between two downloads)
-LLAMA_STEPS = {n: s for n, s in INKLING_STEPS.items() if n != 6}   # (a model on llama.cpp: no tokenizer to write)
+LLAMA_STEPS = {**INKLING_STEPS, 6: "Download"}     # (a model on llama.cpp: no tokenizer to write, 6 is its drafter)
 # Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
 # engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): the GGUFs used in place, the tokenizer
 # written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
@@ -4523,6 +4523,48 @@ def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
     return {"mmproj": str(f)}
 
 
+def llama_drafter_step(a, v: dict, d: Path, gguf: Path) -> str | None:
+    """Step 6 for a model on llama.cpp (--drafting off: none): the drafter that makes its answers faster
+    (tools/llama_drafter.py) - beside the GGUF on this PC, else downloaded into <model folder>/drafter - as the config's
+    "drafter"; None: it has none, or its own file drafts."""
+    if getattr(a, "drafting", None) == "off" or EC.drafts_with({"args": ["--model", str(gguf)]}):
+        return None
+    import llama_drafter as LD
+    from gguf_reader import GGUFFile
+    try:
+        md = GGUFFile(gguf).metadata
+    except Exception:  # noqa: BLE001 - a header it can't read
+        return None
+    f = LD.in_folder(gguf.parent, md, LD.whole(gguf)) if v.get("path") else None
+    f = f or LD.in_folder(d / "drafter", md, LD.whole(gguf))   # (one downloaded before)
+    if f is not None and MI.whole_gguf(f) is None:
+        step(6, "the drafter")
+        ok(f"drafting: ON - {f.name}, used where it is")
+        return str(f)
+    try:
+        at = None
+        if v.get("repo"):
+            sha = LD.hf_quant.commit(v["repo"])
+            at = LD.in_repo(v["repo"], sha, LD.hf_quant.tree(v["repo"], sha), md, LD.whole(gguf))
+        at = at or LD.known(md, gguf.name)
+    except (OSError, ValueError, SystemExit) as e:
+        warn(f"a drafter could not be looked for ({e}): the model answers without one ({ME} --setup asks again)")
+        return None
+    if at is None:
+        return None
+    step(6, "the drafter")
+    folder, _, name = at["path"].rpartition("/")
+    f = d / "drafter" / name
+    form = {"about": f"{v['file_name']}'s drafter (it makes its answers faster)", "repo": at["repo"], "revision": at["revision"],
+            "folder": folder, "files": {name: at["size"]}, "sha256": {name: at["sha256"]}, "download_gb": at["size"] / 1e9,
+            "format": "drafter", **({"gated": True} if v.get("gated") and at["repo"] == v["repo"] else {})}
+    if file_incomplete(form, f) and not offer_download(a, f"the drafter ({at['size'] / 1e9:.1f} GB)", d / "drafter", [f], form, addon=True):
+        warn(f"the drafter was not downloaded: the model answers without one ({ME} --setup asks again)")
+        return None
+    ok(f"drafting: ON - {name}")
+    return str(f)
+
+
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Another mixture-of-experts model (--add-model, MOE_SOURCE): the PC (an NVIDIA GPU from the RTX 20 series, as Gemma
     4's engine), the context (up to what it was trained for) and the folder, the engine (build/mantissa-gemma4), the
@@ -4607,12 +4649,15 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
             stamp_pack(d, shards)
     if not on_llama:
         ok("tokenizer: written from the model file")
+    drafter = llama_drafter_step(a, v, d, gguf) if on_llama else None   # 6
     vision = llama_vision_step(a, v, d, gguf) if on_llama else None   # 7
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
     if on_llama:                                       # (the Models page's engine settings, and those written by hand, kept)
         args += EC.without(old_args, "--model", "--max-context") if Q.family_of(old) == "llama" else []
+        if getattr(a, "drafting", None) in ("on", "off"):
+            args = EC.without(args, EC.SPEC) + ([EC.SPEC, EC.SPEC_OFF] if a.drafting == "off" else [])
     for f in () if on_llama else GEMMA4_KEPT_FLAGS:
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
@@ -4632,6 +4677,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
                "sampling": sampling, "port": port}
         if vision:                                      # (Images switched off on the Models page stays off)
             cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
+        if drafter or old.get("drafter"):               # (Drafting switched off keeps it for when it's on again)
+            cfg["drafter"] = drafter or old["drafter"]
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]
@@ -6581,7 +6628,8 @@ def main() -> int:
     ap.add_argument("--drafting", choices=("measure", "on", "off"),
                     help="the MTP drafter: measure = the speed calibration keeps it only if it is faster on this PC "
                          "(the default with --yes; asked otherwise), on = draft with it, off = without it - both skip "
-                         "the measuring.  Gemma 4: its MTP drafter is downloaded and on unless off")
+                         "the measuring.  Gemma 4, and the models on llama.cpp: their drafter is downloaded and on "
+                         "unless off")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-mantissa-<model>.sh does), or "

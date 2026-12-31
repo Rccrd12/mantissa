@@ -28,12 +28,19 @@ CONTEXT = 65536                                 # the most a first switch starts
 ENGINE_KEYS = ("exe", "args", "env", "gpu", "tokenizer", "lib_dirs", "layer_split", "vision", "vision_off", "mtp_off",
                "dflash2_off", "turbo", "drafter", KEY)
 NOTES = ("tuned", "no_auto_tune", "as_set_up")  # the installer record's notes on an engine's settings: each has its own
-# drafting with the model's own MTP layers: the architectures it was run with on llama.cpp, and the tokens a round that
-# lost the least (docs/models/qwen4-35b-a3b.md)
-MTP_ARCHS = ("qwen4exp", "gemma4")
-MTP = ("--spec-type", "draft-mtp")
-MTP_TOKENS = 2
-DRAFTER = "--spec-draft-model"
+# Drafting: on unless the config says "--spec-type none", with what the model has (drafts_with)
+SPEC, TOKENS, DRAFTER = "--spec-type", "--spec-draft-n-max", "--spec-draft-model"
+SPEC_OFF = "none"
+MTP, DFLASH = "mtp", "dflash"
+# their --spec-type (draft-dflash runs DFlash 2 and DSpark too: it reads which one from the file), and the tokens a round
+SPEC_TYPES = {MTP: "draft-mtp", DFLASH: "draft-dflash"}
+DRAFT_TOKENS = {MTP: 2, DFLASH: 7}
+# the architectures whose own MTP layers llama.cpp v1.2.0 drafts with (the graph_mtp of its src/models)
+MTP_ARCHS = frozenset("""
+bailingmoe3 cohere2moe deepseek2 deepseek32 deepseek4 glm-dsa glm4moe glm5-next hy_v3 mellum mimo2 nemotron_h_moe
+qwen35 qwen35moe qwen3next qwen4exp step35 xing4_0
+""".split())
+GEMMA_MTP = "gemma4-assistant"                  # (Gemma 4's MTP is always a file of its own)
 
 
 def value(args, name: str):
@@ -88,18 +95,47 @@ def header(cfg: dict) -> dict | None:
 
 
 def drafter(cfg: dict) -> str | None:
-    """The MTP drafter llama.cpp takes from a file of its own: Gemma 4's, on or switched off in its config (running()'s
-    "drafter")."""
+    """The drafter llama.cpp takes from a file of its own: the config's "drafter" (the setup's), or Gemma 4's MTP, on or
+    switched off for its own engine."""
     p = (value(cfg.get("args"), "--mtp") or cfg.get("mtp_off")) if Q.family_of(cfg) == "gemma4" else cfg.get("drafter")
     return str(p) if isinstance(p, str) and Path(p).is_file() else None
 
 
-def can_draft(cfg: dict) -> bool:
-    """Whether llama.cpp can draft with this model's MTP."""
+def drafter_kind(path) -> str | None:
+    """What a drafter's file is to llama.cpp: MTP or DFLASH; None: no drafter Mantissa gives it."""
+    h = header({"args": ["--model", str(path)]}) or {}
+    if h.get("arch") == "dflash":
+        return DFLASH
+    return MTP if h.get("arch") == GEMMA_MTP or h.get("mtp") and h["arch"] in MTP_ARCHS else None
+
+
+def _own_mtp(cfg: dict) -> bool:
+    """Whether the model's file has MTP layers llama.cpp drafts with."""
     h = header(cfg)
-    if not h or h["arch"] not in MTP_ARCHS:
-        return False
-    return h["mtp"] or bool(value(cfg.get("args"), DRAFTER) or drafter(cfg))
+    return bool(h and h["mtp"] and h["arch"] in MTP_ARCHS)
+
+
+def drafts_with(cfg: dict) -> str | None:
+    """What llama.cpp drafts with for this model: MTP (its own layers, or a file of them), DFLASH (a file), or None."""
+    p = value(cfg.get("args"), DRAFTER)
+    if not p and _own_mtp(cfg):
+        return MTP
+    p = p or drafter(cfg)
+    return drafter_kind(p) if p else None
+
+
+def split_drafting(cfg: dict) -> tuple[list, list]:
+    """A running() config's arguments without its drafting, and the options that turn it on ([]: it has nothing to draft
+    with, or Drafting is off).  Another --spec-type, or a drafter of another kind, was written by hand: it stays."""
+    args = [str(a) for a in cfg.get("args") or []]
+    spec, by_hand, kind = value(args, SPEC), value(args, DRAFTER), drafts_with(cfg)
+    if spec not in (None, SPEC_OFF, *SPEC_TYPES.values()) or by_hand and not kind and spec != SPEC_OFF:
+        return args, []
+    plain = without(args, SPEC, DRAFTER, TOKENS)
+    if not kind or spec == SPEC_OFF:
+        return plain, []
+    file = by_hand or (None if _own_mtp(cfg) else drafter(cfg))
+    return plain, [SPEC, SPEC_TYPES[kind], TOKENS, value(args, TOKENS) or str(DRAFT_TOKENS[kind]), *([DRAFTER, file] if file else [])]
 
 
 # ------------------------------------------------------------------ which engine
@@ -170,12 +206,6 @@ def kept(cfg: dict, ran: dict) -> dict:
         own = cfg.get("installer") or {}
         out["installer"] = {**inst, **{k: own[k] for k in ("family", *NOTES) if k in own}}
     return out
-
-
-def drafter_args(cfg: dict) -> list:
-    """The option that gives llama.cpp the drafter's file, while it drafts with the MTP."""
-    args = cfg.get("args") or []
-    return [DRAFTER, drafter(cfg)] if value(args, MTP[0]) == MTP[1] and not value(args, DRAFTER) and drafter(cfg) else []
 
 
 def notes(cfg: dict) -> dict:

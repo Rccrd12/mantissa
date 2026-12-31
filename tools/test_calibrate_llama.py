@@ -18,6 +18,7 @@ import calibrate_llama as CL  # noqa: E402
 import setup as SU  # noqa: E402
 
 ARGS = ["--model", "m.gguf", "--max-context", "16384"]
+MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
 
 
 class Engine:
@@ -30,6 +31,8 @@ class Engine:
 
     def restart(self):
         self.set = {f: int(v) for f, v in CAL.tuning_of(self.args, "llama").items() if v is not None}
+        if "--spec-type" in self.args:
+            self.set["drafts"] = True
         self.starts.append(self.set)
         self.write, self.read, self.whole = self.speed(self.set)
 
@@ -118,6 +121,45 @@ class Measure(unittest.TestCase):
         res, _ = tune(speed)
         self.assertEqual(res["settings"], {"--fit-target": "512"})
         self.assertIn({"what": "VRAM kept free 256", "gain": None}, res["report"]["tried"])
+
+    def test_drafting_that_slows_the_model_is_turned_off(self):
+        """Measured with Drafting on, its default; off wins, and the rest is chosen without."""
+        def speed(s):
+            return (30 if s.get("drafts") else 40) * (1.2 if s.get("--fit-target") == 512 else 1), 1000, False
+        res, starts = tune(speed, drafting=MTP)
+        self.assertEqual(res["settings"], {"--spec-type": "none", "--fit-target": "512"})
+        self.assertEqual((res["report"]["default_tok_s"], res["report"]["tok_s"], res["report"]["gain"]), (30, 48, 1.6))
+        self.assertEqual([bool(s.get("drafts")) for s in starts[:4]], [True, False, False, False])
+        self.assertEqual(starts[-1], {"drafts": True})              # (confirmed against the defaults)
+        self.assertEqual(res["report"]["tried"][0], {"what": "Drafting off", "gain": 1.333})
+
+    def test_drafting_that_helps_stays_on(self):
+        res, starts = tune(lambda s: (40 if s.get("drafts") else 30, 1000, True), drafting=MTP)
+        self.assertEqual((res["settings"], res["report"]["tok_s"]), ({}, 40))
+        self.assertEqual([s for s in starts if not s.get("drafts")], [{}])
+
+    def test_drafting_as_fast_as_without_stays_on(self):
+        self.assertEqual(tune(lambda s: (30 if s.get("drafts") else 30.5, 1000, True), drafting=MTP)[0]["settings"], {})
+
+    def test_a_drafter_that_does_not_run(self):
+        """Off, and what is measured is the model without: a gain is over that."""
+        def speed(s):
+            if s.get("drafts"):
+                raise RuntimeError("failed to create the draft context")
+            return 37 if s.get("--fit-target") == 512 else 30, 1000, False
+        res, starts = tune(speed, drafting=MTP)
+        self.assertEqual(res["settings"], {"--spec-type": "none", "--fit-target": "512"})
+        self.assertEqual((res["report"]["default_tok_s"], res["report"]["gain"]), (30, 1.233))
+        self.assertEqual(len([s for s in starts if s.get("drafts")]), 1)
+        res, _ = tune(lambda s: speed(s) if s.get("drafts") else (30, 1000, True), drafting=MTP)
+        self.assertEqual((res["settings"], res["report"]["confirm"]), ({"--spec-type": "none"}, None))
+
+    def test_a_model_that_does_not_run_at_all(self):
+        def speed(s):
+            raise RuntimeError("no memory")
+        for drafting in ((), MTP):
+            with self.assertRaisesRegex(RuntimeError, "no memory"):
+                tune(speed, drafting=drafting)
 
     def test_time_runs_out(self):
         clock = iter(range(0, 100000, 20))

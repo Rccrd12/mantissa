@@ -34,6 +34,9 @@ def fake(argv: list) -> int:
     if "--override-tensor" in argv and (Path(opt("--model")).parent / "full").exists():
         print("0.00.001 E ggml_backend_cuda: failed to allocate CUDA0 buffer: out of memory", flush=True)
         return 1
+    if "--spec-draft-model" in argv and Path(opt("--spec-draft-model")).read_bytes() == b"bad":
+        print("0.00.001 E srv load_model: failed to load draft model", flush=True)
+        return 1
     if (Path(opt("--model")).parent / "broken").exists():
         return 3
     if "--mmproj" in argv and Path(opt("--mmproj")).read_bytes() == b"bad":
@@ -510,6 +513,24 @@ class OnLlama(unittest.TestCase):
         self.with_encoder(mm)
         self.assertFalse(self.req("/health")[1]["images"])
         self.assertEqual(self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]})[0], 200)
+
+    def test_a_drafter_that_does_not_load_leaves_the_model_without(self):
+        drafter = self.d / "drafter.gguf"
+        drafter.write_bytes(b"x")
+        args = ["--model", str(self.gguf), "--max-context", "4096"]
+        eng = Engine(self.engine.spawn[0], [*args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "7", "--spec-draft-model",
+                                            str(drafter)], log=str(self.d / "log3"))
+        self.addCleanup(eng.close)
+        self.assertIn("draft-dflash", eng.spawn[1])
+        drafter.write_bytes(b"bad")
+        eng.lenient = False                                             # (a tuning is told)
+        with self.assertRaisesRegex(RuntimeError, "draft"):
+            eng.restart()
+        eng.lenient = True
+        with mock.patch("builtins.print") as said:
+            eng.restart()
+        self.assertIn("without", said.call_args[0][0])
+        self.assertEqual((eng.alive(), eng.spawn[1]), (True, args))
 
     def test_what_is_refused(self):
         s, b = self.chat("refuse")

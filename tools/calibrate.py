@@ -337,7 +337,12 @@ def run(cfg: dict, say=print, start_engine=None, on_progress=None, cancel: threa
     family = models.engine(cfg)
     if family == "llama":
         import calibrate_llama
-        return calibrate_llama.measure(models.llama_args(cfg), start_engine, say, budget_s, on_progress, cancel)
+        import engine_choice
+        # (from the defaults: Drafting on, where an earlier tuning turned it off too)
+        plain, drafting = engine_choice.split_drafting({**cfg, "args": apply([str(a) for a in cfg["args"]], {}, "llama")})
+        plain = models.llama_args({**cfg, "args": [*plain, "--spec-type", "none"]}) if drafting else models.llama_args(cfg)
+        return calibrate_llama.measure(plain, start_engine, say, budget_s, on_progress, cancel, drafting=drafting,
+                                       sampling=cfg.get("sampling"))
     ids_list = prompt_ids(Path(cfg["tokenizer"]))
     args = list(cfg["args"])
     if family == "qwen" and isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:
@@ -375,6 +380,7 @@ def initial_steps(family: str = "qwen", prep_detail: str = "Loading the model…
     elif family == "llama":
         steps += [
             row("baseline", "Measure baseline (defaults)"),
+            row("drafting", "Test without drafting"),
             row("fit", "Test what goes on the GPU"),
             row("threads", "Test CPU threads"),
             row("ubatch", "Test the prompt batch"),
@@ -986,7 +992,7 @@ DEFAULTS = {
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
     "mistral5": {"--cpu-threads": None},
-    "llama": {"--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
+    "llama": {"--spec-type": None, "--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
 DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts model: the same engine)
 
@@ -994,12 +1000,18 @@ DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts mo
 # what the Models page calls them
 LABELS = {"--pcie-frac": "PCIe share", "--spec-min-p": "Draft floor", "--pool-workers": "CPU workers",
           "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads",
-          "--fit-target": "VRAM kept free", "--cpu-weights": "MiB on the CPU", "--ubatch-size": "Prompt batch"}
+          "--fit-target": "VRAM kept free", "--cpu-weights": "MiB on the CPU", "--ubatch-size": "Prompt batch",
+          "--spec-type": "Drafting"}
+# llama.cpp drafts unless its --spec-type is "none": a tuning sets that or nothing; one not here was written by hand and stays
+SPEC_OURS = (None, "none", "draft-mtp", "draft-dflash")
 
 
 def tuning_of(args: list[str], family: str = "qwen") -> dict:
     """The settings a calibration may set, as `args` has them ({flag: value}, None: the engine's own choice)."""
-    return {flag: arg_value(args, flag) for flag in DEFAULTS.get(family, DEFAULTS["qwen"])}
+    out = {flag: arg_value(args, flag) for flag in DEFAULTS.get(family, DEFAULTS["qwen"])}
+    if out.get("--spec-type") not in (None, "none"):
+        out["--spec-type"] = None
+    return out
 
 
 def at_defaults(args: list[str], family: str = "qwen") -> bool:
@@ -1012,7 +1024,8 @@ def apply(args: list[str], settings: dict, family: str = "qwen") -> list[str]:
     default (the engine's own choice), so an older calibration's values never linger."""
     out = list(args)
     for flag, default in DEFAULTS.get(family, DEFAULTS["qwen"]).items():
-        out = with_arg(out, flag, settings.get(flag, default))
+        if flag != "--spec-type" or arg_value(out, flag) in SPEC_OURS:
+            out = with_arg(out, flag, settings.get(flag, default))
     return out
 
 
