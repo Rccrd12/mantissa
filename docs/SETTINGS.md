@@ -215,7 +215,7 @@ unloads. Only the part that changed is written. A request that arrives in the mi
 The disk always keeps 5 GB free. A chat of 44,000 tokens takes 480 MB with Qwen4 and its NVFP4 KV cache, one of 42,000
 takes 550 MB with Mistral 5 Nano. Deleting a chat deletes its file, and so does an update of the engine or of the model's
 file, which could not read it. The files hold the chat's tokens unencrypted, as the rest of Mantissa's folder.
-`tools/park_check.py run --unload` checks that a chat comes back as it left.
+`tools/chat_file_check.py` checks on your PC that a chat comes back as it left, and times it.
 
 ### The system prompt of new chats
 
