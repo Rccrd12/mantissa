@@ -1,5 +1,5 @@
 {
- "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in ISTA-DASLab's GSQ-RCO-Q4_K_S GGUF, on the `mantissa` engine's Qwen path like GSQ-RCO-IQ3_XXS (download_qwen4_35b_gsq-iq3_xxs.json). Shard 1 is ISTA-DASLab's; the repo ships no shard 2, so shard 2 here is unsloth's IQ4_NL table, the file every unsloth quant shares. Its header was read on Hugging Face and every type in it is one the engine has a kernel for; it was not run. \"revision\" is the commit the header was read at; each sha256 is from the Hugging Face API.",
+ "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in ISTA-DASLab's GSQ-RCO-Q4_K_S GGUF, on the `mantissa` engine's Qwen path like GSQ-RCO-IQ3_XXS (download_qwen4_35b_gsq-iq3_xxs.json). Shard 1 is ISTA-DASLab's; the repo ships no shard 2, so shard 2 here is unsloth's IQ4_NL table, the file every unsloth quant shares. Its header was read on Hugging Face and every type in it is one the engine has a kernel for. Run on an 8 GB laptop with 32 GB of RAM on 2026-12-31 (docs/MODELS.md). \"revision\" is the commit the header was read at; each sha256 is from the Hugging Face API.",
  "name": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
  "model": "Qwen4-35B-A3B",
  "quant": "GSQ-RCO-Q4_K_S",

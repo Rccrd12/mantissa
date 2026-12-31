@@ -95,8 +95,9 @@ After any crash the engine's log, `mantissa-<model>.log` beside the config, usua
 ## Answers in the wrong language
 
 - **Qwen4 sometimes slips English words or Chinese characters into answers in other languages.** It does on every
-  engine, in BF16 too. Turn on Settings › Chat defaults › **Block Chinese, Japanese and Korean characters** to keep
-  those characters out of the answers (Qwen4 only).
+  engine, in BF16 too. Settings › Chat defaults › **Block Chinese, Japanese and Korean characters** (Qwen4 only) keeps those
+  characters out of the answers. It is on unless you turned it off, and leaves alone the chats with those characters, a picture,
+  one of those languages by name, or a translation. English words can still slip in.
 - **Whole answers in English with that switch on**, most of all with thinking off: before 2.0.1 the switch also told
   the model to answer in English in every chat. Fixed in 2.0.1: update.
 - **The language correction** (`--setup --langfix`, a 30 MB download) lowers the scripts the language being written

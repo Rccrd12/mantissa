@@ -177,7 +177,7 @@ export function setScheme(c) {
 // (the sampling: each model's own as its developer publishes it - SAMPLING_DEFAULTS, set by setFamily - until the
 // server's run config names its own: loadHealth)
 export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
-                         mcp: true, system: "", sys_default: false, block_cjk: false, auto_compact: true, web_search: false, zim: true,
+                         mcp: true, system: "", sys_default: false, block_cjk: true, auto_compact: true, web_search: false, zim: true,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // Qwen4-35B-A3B (Qwen4's template): Off and its own three, low / high (its default) / xhigh - the server writes them so
@@ -275,6 +275,7 @@ export function loadPrefs(key = prefsKey()) {
   if (own.prefs_v !== 3 && S.health && S.health.model) {   // (once, against this model's defaults - not the built-in)
     own = {...own, prefs_v: 3};
     for (const k of CHOSEN) if (k in own && String(own[k]) === String(DEFAULTS[k])) delete own[k];
+    if (own.block_cjk === false) delete own.block_cjk;   // (the default then: not a choice either)
     store.set(key, own);
   }
   const p = {...DEFAULTS, ...own};

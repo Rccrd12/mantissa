@@ -35,7 +35,8 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, for speed on code): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
 | `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, its speed not measured yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
 | `qwen4-35b-gyro-m`, `-gyro-l` | AgentionAI Gyro-M and Gyro-L: the same experts, dense weights in Q8_0 (offered, not run yet) | 23.7, 28.4 GB | 8.0, 12.3 GiB |
-| `qwen4-35b-gsq-iq2_s`, `-gsq-q3_k_xxs`, `-gsq-q2_k_xl`, `-gsq-q3_k`, `-gsq-iq3_s`, `-gsq-q3_k_xl`, `-gsq-q4_k_s` | ISTA-DASLab's other GSQ-RCO files (offered, not run yet) | 24.9 to 32.4 GB | 9.4 to 15.8 GiB |
+| `qwen4-35b-gsq-iq2_s`, `-gsq-q3_k_xxs`, `-gsq-q2_k_xl`, `-gsq-q3_k`, `-gsq-iq3_s`, `-gsq-q3_k_xl` | ISTA-DASLab's other GSQ-RCO files (offered, not run yet) | 24.9 to 30.3 GB | 9.4 to 13.8 GiB |
+| `qwen4-35b-gsq-q4_k_s` | ISTA-DASLab GSQ-RCO Q4_K_S (offered, never recommended): IQ4_XS and Q4_K experts, a few layers in Q2_K and Q3_K, [measured below](#gsq-rco-q4_k_s-on-8-gb) | 32.4 GB | 15.8 GiB |
 | `qwen4-35b-q2_k_xl` | UD-Q2_K_XL (offered, never recommended): IQ3_XXS / IQ3_S / IQ4_XS experts, [measured below](#ud-q2_k_xl-or-gsq-rco-iq3_xxs-on-8-gb) | 27.7 GB | 12.4 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
@@ -108,6 +109,20 @@ UD-Q2_K_XL is closer to the larger quant on all three texts, most of all on code
 favour it a little. Over the 12 questions the two write at the same speed, within the error (-1.6%, from -6.0 to +3.0). On
 code it is about 8% slower. Its reasoning was about 10% longer, within the error too (from -6 to +31%). It isn't measured with
 16 GB of RAM or on a 6 GB card.
+
+#### GSQ-RCO Q4_K_S on 8 GB
+
+ISTA-DASLab's 4-bit file runs on the same laptop, slower and with little RAM to spare, 2026-12-31. Its answers weren't compared.
+
+| | GSQ-RCO IQ3_XXS | GSQ-RCO Q4_K_S |
+| --- | ---: | ---: |
+| 12 everyday questions in Italian, tok/s (median) | **100** | 91 |
+| Code, tok/s (one text, median of 3) | **154** | 121 |
+| Experts in the GPU's cache | 3,109 | 1,873 |
+| Least RAM free, idle PC | 6.0 GiB | 2.5 GiB |
+| Least RAM free, 3 GiB more held by other programs | 2.5 GiB | 0.15 GiB |
+
+The engine read no experts from the SSD, even with the RAM full. How the other programs run then wasn't measured.
 
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too, more slowly. On 4 GB none starts, whatever the quant: the engine's own weights

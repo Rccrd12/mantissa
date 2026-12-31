@@ -402,7 +402,7 @@ function ChatDefaults({flash}) {
           onInput=${(e) => set({[k]: decimalText(e.target.value)})}/></label>`)}
     </div></div><//>
     ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
-    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Applies to answers, not to thinking.">
+    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Chats that use or mention these languages keep them.">
       <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
     <${Group} cap="Long chats">
     <${Row} icon="compact" label="Compact by itself when the context is full" sub="Above 80%, the model continues from a summary of the chat.">
