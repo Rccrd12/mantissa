@@ -4,14 +4,16 @@
 #     curl -fsSL https://raw.githubusercontent.com/Rccrd12/mantissa/main/.github/gpu-runner.sh | bash -s TOKEN
 #
 # TOKEN: from the repository's Settings > Actions > Runners > New self-hosted runner, the word after --token.  It works for
-# one hour and only registers a runner.  The runner goes on in the background once the terminal is closed, and stops with
-# the machine: destroy the machine when the work is done, then take the runner off the same page.
+# one hour and only registers a runner.  The runner goes on in the background once the terminal is closed, and starts again
+# with the machine (Vast.ai's /root/onstart.sh).  If it is off, the same line without TOKEN starts it.  Destroy the machine
+# when the work is done, then take the runner off the same page.
 set -euo pipefail
 main() {                     # (read whole before it runs: piped into bash, a command that reads its input would eat the rest)
-TOKEN=${1:?the token from Settings > Actions > Runners > New self-hosted runner}
+TOKEN=${1:-}
 URL=https://github.com/Rccrd12/mantissa
 DIR=$HOME/actions-runner
 fail() { echo; echo "NOT CONNECTED: $*"; exit 1; }
+[ -n "$TOKEN" ] || [ -f "$DIR/.runner" ] || fail "it needs the token from Settings > Actions > Runners > New self-hosted runner"
 
 GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2> /dev/null | head -1) || true
 [ -n "$GPU" ] || fail "nvidia-smi finds no NVIDIA GPU here"
@@ -49,7 +51,20 @@ fi
 NAME=$(echo "$GPU" | sed 's/NVIDIA //; s/GeForce //' | tr -c 'A-Za-z0-9\n' '-')-$(hostname | cut -c1-12)
 [ -f .runner ] || ./config.sh --unattended --replace --url "$URL" --token "$TOKEN" --name "$NAME" --labels gpu ||
   fail "GitHub refused the token: it lasts an hour, take a new one from the same page"
+if [ "$(id -u)" = 0 ] && { [ -n "${CONTAINER_ID:-}" ] || [ -f /root/onstart.sh ]; }; then      # (Vast.ai: what it runs each time the machine starts)
+  [ -f /root/onstart.sh ] || printf '#!/bin/bash\n' > /root/onstart.sh
+  grep -q "mantissa runner" /root/onstart.sh || cat >> /root/onstart.sh <<EOF
+
+# mantissa runner (.github/gpu-runner.sh)
+pgrep -f "$DIR/bin/Runner.Listener" > /dev/null || ( cd "$DIR" && export HOME="$HOME" RUNNER_ALLOW_RUNASROOT=1 && setsid nohup ./run.sh > runner.log 2>&1 < /dev/null & )
+EOF
+  chmod +x /root/onstart.sh
+fi
+if [ -z "$TOKEN" ] && ! pgrep -f "$DIR/bin/Runner.Worker" > /dev/null; then      # (asked to start it again: one that hangs goes)
+  pkill -f "$DIR/bin/Runner.Listener" && sleep 5 || true
+fi
 if ! pgrep -f "$DIR/bin/Runner.Listener" > /dev/null; then
+  rm -f runner.log
   setsid nohup ./run.sh > runner.log 2>&1 < /dev/null &
 fi
 for _ in $(seq 30); do

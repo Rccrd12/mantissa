@@ -29,7 +29,7 @@ bad=0
 for m in ${LIST:-qwen mistral}; do
   case $m in
     qwen)    flag=(--qwen-quant "$GSQ") ;;
-    mistral) flag=(--model mistral-5-nano) ;;
+    mistral) flag=(--model mistral-5-nano-iq2_xxs) ;;
     *) say "$m: not one of qwen mistral"; continue ;;
   esac
   say ""

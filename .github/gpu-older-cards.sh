@@ -5,13 +5,15 @@
 #
 # The machine: Linux with an NVIDIA GPU of 8 GB or more, 32 GB of RAM (48 is better), 150 GB free on an SSD, a desktop
 # CPU if there is a choice.  As root in a container it installs what is missing, CUDA's compiler included.
-#   LIST         the models, in this order: mistral qwen moe inkling (all by default; the most is decided by the first two)
+#   LIST         the models, in this order: mistral qwen moe inkling (all by default; the most is decided by the first two),
+#                and mistral-iq2, unsloth's UD-IQ2_XXS where mistral is another file
 #   VRAM_CAP_GB  the card used as one of that much VRAM, its long prompt 16K.  By default a card over 10 GB is measured whole,
 #                then as 8 GB
 #   CORES        only that many of the CPU's cores, both threads of each: a rented server as a desktop
-#   OFFLINE=1    only the models already here, nothing downloaded
+#   OFFLINE      1: only the models already here, nothing downloaded; or the names of the ones not to download
 #   VARIANTS     other arms for LIST's one model, |-separated (tools/card_arms.py): "today|eight --cpu-threads 8"
-#   TUNE_REF     a branch to merge first, here only: what its Tune for this PC finds, twice, in place of the arms
+#   WITH_REF     a branch or commit to merge first, here only: its defaults against the older way, then Tune for this PC twice
+#   TUNE_REF     the same, Tune for this PC alone
 #   ROUNDS       how many times the arms take turns (3, Qwen4's and Gemma 4's 5)
 # About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
 # $1: the folder for the results (default ~/mantissa-older).  summary.md there is what to send back: each table ends in
@@ -92,11 +94,12 @@ EOF
   ON=(taskset -c "$SET")
   say "- as a CPU of $CORES cores: processors $SET"
 fi
-if [ -n "${TUNE_REF:-}" ]; then
-  { git fetch -q --unshallow origin; git fetch -q origin "$TUNE_REF" &&
+REF=${WITH_REF:-${TUNE_REF:-}}
+if [ -n "$REF" ]; then
+  { git fetch -q --unshallow origin; git fetch -q origin "$REF" &&
     git -c user.name=gpu-run -c user.email=gpu-run@localhost merge -q --no-edit FETCH_HEAD; } > "$OUT/merge.log" 2>&1 ||
-    { say "$TUNE_REF does not merge: $(tail -1 "$OUT/merge.log")"; exit 1; }
-  say "- with $TUNE_REF ($(git rev-parse --short FETCH_HEAD))"
+    { say "$REF does not merge: $(tail -1 "$OUT/merge.log")"; exit 1; }
+  say "- with $REF ($(git rev-parse --short FETCH_HEAD))"
 fi
 
 BPID=
@@ -110,12 +113,19 @@ tune() {   # the config, its log
   { echo '```'; grep -E '^    |"settings"|"--' "$2" | cut -c1-160 | tail -24; echo '```'; } | tee -a "$S"
 }
 
+tune_twice() {   # the config, the folder of config.json, which both start from
+  local t
+  for t in 1 2; do cp "$2/config.json" "$1"; tune "$1" "$2/tune-$t.log"; done
+}
+
 one() {   # the model, the pass's name, its long prompt's tokens
   local m=$1 pass=$2 long=$3 flag arms cf t0 dir=$OUT/$2/$1 rounds=${ROUNDS:-3} fetch=--download-model
-  [ -z "${OFFLINE:-}" ] || fetch=
+  if [ "${OFFLINE:-}" = 1 ] || [[ " ${OFFLINE:-} " == *" $m "* ]]; then fetch=; fi
   mkdir -p "$dir"
   case $m in
-    mistral) flag=(--model mistral-5-nano)
+    mistral|mistral-iq2)
+             flag=(--model mistral-5-nano)
+             [ "$m" = mistral ] || flag=(--model mistral-5-nano-iq2_xxs)
              arms=(--arm "launches NEMO_STEP=0" --arm "graphs NEMO_STEP=1") ;;
     qwen)    flag=(--qwen-quant "$GSQ")
              arms=(--arm "cpu-alone draft=mtp MANTISSA_LINK=0" --arm "link draft=mtp MANTISSA_LINK=1"
@@ -131,6 +141,13 @@ one() {   # the model, the pass's name, its long prompt's tokens
              arms=(--arm "today") ;;
     *) say "$m: not one of mistral qwen moe inkling"; return ;;
   esac
+  if [ -n "${WITH_REF:-}" ]; then
+    rounds=${ROUNDS:-3}
+    case $m in
+      mistral*) arms=(--arm "launches NEMO_STEP=0" --arm "default") ;;
+      qwen)     arms=(--arm "cpu-alone draft=mtp MANTISSA_LINK=0" --arm "default draft=mtp") ;;
+    esac
+  fi
   if [ -n "${VARIANTS:-}" ]; then
     local v; arms=(); while read -r v; do arms+=(--arm "$v"); done < <(tr '|' '\n' <<< "$VARIANTS")
   fi
@@ -150,16 +167,14 @@ one() {   # the model, the pass's name, its long prompt's tokens
   fi
   say "Set up in $(( $(date +%s) - t0 )) s."
   if [ -n "$LPID" ]; then wait "$LPID"; LPID=; fi      # (never a build beside a measure)
-  if [ -n "${TUNE_REF:-}" ]; then
-    cp "$cf" "$dir/config.json"
-    for t in 1 2; do cp "$dir/config.json" "$cf"; tune "$cf" "$dir/tune-$t.log"; done
-    return
-  fi
+  cp "$cf" "$dir/config.json"
+  if [ -n "${TUNE_REF:-}" ]; then tune_twice "$cf" "$dir"; return; fi
   local ref=()
   [ -x "$LL/build/bin/llama-server" ] && ref=(--llama "$LL/build/bin/llama-server")
   "${ON[@]}" .venv/bin/python tools/card_arms.py "$cf" --out "$dir" --rounds "$rounds" --long "$long" "${ref[@]}" "${arms[@]}" 2>&1 | tee "$dir/arms.log"
   if [ -f "$dir/summary.md" ]; then cat "$dir/summary.md" >> "$S"; else say "The arms did not run:"; tail -5 "$dir/arms.log" >> "$S"; fi
-  tune "$cf" "$dir/tune.log"
+  if [ -n "${VARIANTS:-}" ] && [ -n "${WITH_REF:-}" ]; then return; fi      # (WITH_REF's Tune is its own run)
+  if [ -n "${WITH_REF:-}" ]; then tune_twice "$cf" "$dir"; else tune "$cf" "$dir/tune.log"; fi
 }
 
 run_pass() {   # the pass's name, its VRAM in GB ("": the whole card)
