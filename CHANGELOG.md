@@ -126,6 +126,10 @@ slower, much slower from a hard disk or a SATA SSD, or that it may not start, wi
 On an RTX 20 or 40 both stay off until they are measured there: `NEMO_STEP=1` and `MANTISSA_LINK=1` try them, and
 `.github/gpu-older-cards.sh` measures them on a rented card.
 
+**Gemma 4 and GLM-4.7-Flash read a prompt sooner.** On an RTX 5070 Laptop 8 GB, GLM-4.7-Flash's first word after 1,600
+tokens comes in 0.68 s instead of 0.82, and Gemma 4's after 400 in 0.29 s instead of 0.34. GLM's first long prompt no longer
+takes longer than the next ones.
+
 **GLM-4.7-Flash, DeepSeek V3 and other files with an MTP block of their own draft with it again.** GLM writes 13 to 20%
 faster with it on an RTX 5070 Laptop 8 GB: 2.2.0 turned it off for a loss that was an error of its attention, fixed
 since. The Models page has Drafting for them.
