@@ -1,5 +1,5 @@
-// iq_tiles.cuh - a prompt's rows through IQ1_S to IQ2_S experts on the tensor cores (launched by expert_kernels.cu, declared
-// in expert_kernels.hpp).
+// iq_tiles.cuh - a prompt's rows through IQ1_S to IQ2_S experts, and IQ1_M matrices of every token, on the tensor cores
+// (launched by expert_kernels.cu, declared in expert_kernels.hpp).
 //
 // expert_tiles.cuh's tile with dense_tiles.cuh's way with scales: every 32 or 16 of a row's 128 weights have one, up to 31
 // times one another, and are brought to the largest one's as int8.  With one scale a weight has six values at most, worked
@@ -50,6 +50,7 @@ template <int T> struct TileIq {
     __device__ __forceinline__ TileIq(const uint4* table, uint4* mem, int tid)
         : tb(reinterpret_cast<const uint32_t*>(table)), q(mem), g(mem + 2 * PIECES * TILE_OUT),
           d(reinterpret_cast<float*>(mem + 2 * (PIECES + VALUES) * TILE_OUT)), tid(tid) {}
+    __device__ __forceinline__ TileIq(uint4* mem, int tid) : TileIq(mem, mem + TAB / 4, tid) {}   // (dense_tiles.cuh: the table, then the rest)
     __device__ __forceinline__ void load(const uint8_t* row, int k) {
         const int h = k & 1;
         const uint8_t* p = row + (size_t) (k >> 1) * F::BYTES;

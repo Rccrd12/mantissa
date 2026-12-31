@@ -4,7 +4,7 @@ docs/SETTINGS.md "Long chats on the SSD")  It starts a server of its own on anot
 its own folder for the chats' files; close Mantissa first, the GPU holds one model.
 
     python tools/chat_file_check.py --config mantissa-qwen4-35b.json --out runs/chat-file [--tokens 45000] [--ctx 65536]
-                                    [--exe <another engine>] [--picture] [--think] [--effort none]
+                                    [--exe <another engine>] [--picture] [--pasted] [--think] [--effort none]
 
 1. live:   A1, A2, A3 one after the other, no file: what the chat answers when it never leaves.
 2. unload: A1, Unload (saves), A2 (loads the model, the chat from its file).
@@ -14,6 +14,7 @@ its own folder for the chats' files; close Mantissa first, the GPU holds one mod
 4. again:  A3 with no file, on a fresh engine: how long reading it all takes.
 5. limit:  Disk space for chats at 0: no file is left.
 The system prompt hides five codes at different depths and A2 / A3 ask for them: right codes = the memory is right.
+--pasted puts the long text in the first message instead, as a person pastes it.
 """
 import argparse, base64, hashlib, json, os, random, re, struct, subprocess, sys, time, urllib.request, zlib
 from pathlib import Path
@@ -26,6 +27,7 @@ ap.add_argument("--tokens", type=int, default=45000)
 ap.add_argument("--ctx", type=int, default=65536)
 ap.add_argument("--port", type=int, default=8099)
 ap.add_argument("--picture", action="store_true")
+ap.add_argument("--pasted", action="store_true", help="the long text in the first message, not in the system prompt")
 ap.add_argument("--effort")
 ap.add_argument("--think", action="store_true", help="the model may think, as in the app (its thoughts are not in the next prompt)")
 ap.add_argument("--arg", default="", help="more engine arguments")
@@ -159,9 +161,11 @@ rnd = random.Random(7)
 corpus = ab.Corpus(None)
 codes = [f"{rnd.randrange(1000, 9999)}" for _ in range(5)]
 body = "".join(corpus.take(rnd, a.tokens // 5) + f"\n\nNOTE: the code of station {i + 1} is {c}.\n\n" for i, c in enumerate(codes))
-sys_msg = {"role": "system", "content": "You answer briefly. Reference text:\n" + body}
+text = "Reference text:\n" + body
+sys_msg = {"role": "system", "content": "You answer briefly." + ("" if a.pasted else " " + text)}
+ask = lambda q: text + "\n\n" + q if a.pasted else q  # noqa: E731  (the first message, with this question)
 q1 = "In one line: what kind of text is the reference text?"
-first = [{"type": "text", "text": q1 + " And what does the picture show?"}, {"type": "image_url", "image_url": {"url": picture()}}] if a.picture else q1
+first = [{"type": "text", "text": ask(q1 + " And what does the picture show?")}, {"type": "image_url", "image_url": {"url": picture()}}] if a.picture else ask(q1)
 m1 = [sys_msg, {"role": "user", "content": first}]
 Q2 = "List the codes of stations 1, 2, 3, 4 and 5, one per line." + (" Then say which shape and which colours the picture had." if a.picture else "")
 Q3 = "Now only the codes of stations 5, 3 and 1, in this order, on one line. Then one sentence about the reference text."
@@ -226,7 +230,7 @@ try:
     quiet()
     kill()
     start()
-    F1 = chat([sys_msg, {"role": "user", "content": Q2F}], KEEP); show("fork", F1)
+    F1 = chat([sys_msg, {"role": "user", "content": ask(Q2F)}], KEEP); show("fork", F1)
     res["fork"] = [F1]
     kill()
     start()

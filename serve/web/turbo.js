@@ -5,7 +5,7 @@
 // the engine's is in the run config (serve/models.py).
 import {html} from "./preact.js";
 import {api, esc, store} from "./lib.js";
-import {S, THINKING, P, confirmDialog, emit, loadPrefs, prefsKey, toast} from "./state.js";
+import {S, THINKING, P, confirmDialog, emit, loadPrefs, prefsKey, reloadHere, toast} from "./state.js";
 import {loadTime} from "./server.js";
 import {turboEnter, turboLeave} from "./turbo-core.js";
 
@@ -38,7 +38,7 @@ function enterPrefs() {
   store.set(snapKey(), snapshot);
   store.set(prefsKey(), next);
   loadPrefs();
-  if (S.current) S.current.thinking = P.thinking;
+  if (S.current && THINKING.length) S.current.thinking = P.thinking;
 }
 function leavePrefs() {
   const snap = store.get(snapKey(), null);
@@ -47,7 +47,7 @@ function leavePrefs() {
   store.set(prefsKey(), back.stored);
   try { localStorage.removeItem("mantissa." + snapKey()); } catch (e) { /* ignore */ }
   loadPrefs();
-  if (S.current) S.current.thinking = back.chatThinking !== undefined ? back.chatThinking : P.thinking;
+  if (S.current && THINKING.length) S.current.thinking = back.chatThinking !== undefined ? back.chatThinking : P.thinking;
 }
 
 // follow the restart the engine's part asks for, then load the page again with the model that runs
@@ -62,7 +62,7 @@ async function followRestart(on) {
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {
       toast("success", on ? "Turbo is on" : "Turbo is off", "Reloading the page…", 3000);
-      setTimeout(() => location.reload(), 900);
+      setTimeout(reloadHere, 900);
       return;
     }
   }

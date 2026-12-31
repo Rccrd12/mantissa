@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import mantissa_quants as Q  # noqa: E402
 import model_add as MA  # noqa: E402
 from serve import models as M  # noqa: E402
 from test_gguf_inspect import header  # noqa: E402
-from test_model_add import qwen3moe  # noqa: E402
+from test_model_add import cut, dense, qwen3moe, whole  # noqa: E402
 
 REPO = "someone/Qwen3-30B-A3B-Instruct-2507-GGUF"
 GPU = {"index": 0, "name": "RTX 4060", "vram_gb": 8.0, "arch": "89"}
@@ -109,6 +110,162 @@ class Route(unittest.TestCase):
                 mantissa.add_model_look(REPO)
         self.assertIn("Q4_K_M, Q8_0", fail.call_args[0][0])
         self.assertIn(f"{REPO}:QUANT", fail.call_args[0][1])
+
+    def folder(self, *names) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name).resolve()
+        for n in names:
+            whole(d / f"{n}.gguf", *qwen3moe())
+        cut(whole(d / "half.gguf", *dense()))
+        return d
+
+    def test_a_folder_with_one_model_that_runs_is_that_model(self):
+        d = self.folder("mine")
+        with quiet():
+            v = mantissa.add_model_look(str(d))
+        self.assertEqual((v["family"], v["path"]), ("moe", str(d / "mine.gguf")))
+
+    def test_a_folder_with_more_names_them_when_nothing_can_be_asked(self):
+        d = self.folder("one", "two")
+        for argv, says in ((str(d), "one, two"), (str(self.folder()), "nothing in ")):
+            with quiet(), patch.object(sys, "stdin", None), \
+                    patch.object(mantissa, "fail", side_effect=SystemExit) as fail, self.assertRaises(SystemExit):
+                mantissa.add_model_look(argv)
+            self.assertIn(says, fail.call_args[0][0])
+            self.assertNotIn("half", fail.call_args[0][0])
+
+
+class NotFoundInTheWindow(unittest.TestCase):
+    """The window's step 5, the model not in the folder shown: the other models there are listed, one that runs can be
+    used in its place - set up as --add-model would -, and the others say why not."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+
+    def ask(self, *answers, look=lambda root: set(), engines=None, **kw):
+        asked = []
+
+        class UI:
+            in_window = True
+
+            def say(self, msg):
+                return True
+
+            def locate(self, question, intro, download, whole="", there=None):
+                asked.append((intro[0], there))
+                return answers[len(asked) - 1]
+        with patch.object(mantissa.S, "UI", UI()), quiet():
+            try:
+                got = mantissa.window_not_found("The model", 29, look, None, engines, **kw)
+            except mantissa.AnotherModel as e:
+                got = e.verdict
+        return got, asked
+
+    def test_the_folders_own_models_are_shown_and_one_is_used(self):
+        mine = whole(self.dir / "mine.gguf", *qwen3moe())
+        cut(whole(self.dir / "half.gguf", *dense()))
+        got, asked = self.ask(str(self.dir), {"model": str(mine)})
+        self.assertEqual((got["family"], got["path"]), ("moe", str(mine)))
+        self.assertIsNone(asked[0][1])
+        self.assertIn("Use a model that is there", asked[1][0])
+        there = asked[1][1]
+        self.assertEqual([(r["name"], r["ok"]) for r in there["models"]], [("mine", True), ("half", False)])
+        self.assertIn("incomplete", there["models"][1]["problems"][0])
+        self.assertEqual(there["note"], MA.NOT_MEASURED)
+
+    def test_the_file_itself_shown(self):
+        whole(self.dir / "other.gguf", *qwen3moe())
+        mine = whole(self.dir / "mine.gguf", *dense())
+        _, asked = self.ask(str(mine), None)
+        self.assertEqual([r["name"] for r in asked[1][1]["models"]], ["mine"])
+        self.assertTrue(asked[1][0].startswith("mine.gguf is another model. Use it"), asked[1][0])
+
+    def test_the_file_shown_is_looked_at_alone(self):
+        """Never another model beside it: look() gets the file, not its folder."""
+        mine, seen = whole(self.dir / "mine.gguf", *dense()), []
+        self.ask(str(mine), None, look=lambda p: seen.append(p) or set())
+        self.assertEqual(seen, [mine])
+
+    def test_one_that_is_incomplete_is_said_at_first(self):
+        half = cut(whole(self.dir / "m.gguf", *dense()))
+        text = mantissa.cut_text([(half, "m", "not whole")])
+        self.assertRegex(text, rf"^The file in {re.escape(str(self.dir))} is incomplete, \d+\.\d GB of \d+\.\d\.$")
+        self.assertEqual(mantissa.cut_text([(whole(self.dir / "n.gguf", *dense()), "n", "another")]), "")
+        _, asked = self.ask(str(self.dir / "none"), None, cut=text)
+        self.assertEqual(asked[0][0], f"{text} Download it again, or choose another folder.")
+        self.assertIn("It is not in ", asked[1][0])
+
+    def test_the_model_being_set_up_wins(self):
+        whole(self.dir / "mine.gguf", *qwen3moe())
+        got, asked = self.ask(str(self.dir), look=lambda root: {"qwen4-35b"})
+        self.assertEqual((got, len(asked)), ({"qwen4-35b"}, 1))
+
+    def test_without_its_engine_it_can_not_be_used(self):
+        whole(self.dir / "mine.gguf", *qwen3moe())
+        _, asked = self.ask(str(self.dir), None, engines=["qwen", "llama"])
+        r = asked[1][1]["models"][0]
+        self.assertEqual((r["ok"], r["problems"]), (False, ["the MoE engine doesn't run on this PC's GPU"]))
+        self.assertNotIn("Use a model", asked[1][0])
+        self.assertEqual(asked[1][1]["note"], "")
+
+    def test_an_empty_folder_shows_none(self):
+        got, asked = self.ask(str(self.dir), None)
+        self.assertEqual((got, asked[1][1]), (set(), None))
+        self.assertIn("It is not in", asked[1][0])
+
+    def test_a_model_gone_meanwhile_is_said_and_asked_again(self):
+        whole(self.dir / "mine.gguf", *qwen3moe())
+        got, asked = self.ask(str(self.dir), {"model": str(self.dir / "gone.gguf")}, None)
+        self.assertEqual((got, len(asked)), (set(), 3))
+        self.assertIn("gone.gguf won't run here", asked[2][0])
+
+    def test_the_setup_goes_on_with_it(self):
+        """Its family's own setup, with the options of the model before it cleared."""
+        mine = whole(self.dir / "mine.gguf", *qwen3moe())
+        mantissa.MOE_SOURCE.clear()
+        self.addCleanup(mantissa.MOE_SOURCE.clear)
+        a = types.SimpleNamespace(qwen_quant="qwen4-35b", qwen_repo=None, qwen_gguf=None, gemma4_quant=None,
+                                  inkling_quant=None, model_dir=None, search_roots=["x"], context=65536, family="qwen",
+                                  drafting=None, setup=True)
+        ran = []
+
+        def set_up_family(a, prev, family, pc, choosing, of):
+            ran.append((family, a.qwen_quant, a.context, a.search_roots))
+            if len(ran) == 1:
+                raise mantissa.AnotherModel(MA.look_file(mine))
+            return "written"
+        with patch.object(mantissa, "set_up_family", set_up_family), quiet():
+            self.assertEqual(mantissa.set_up(a, {}), "written")
+        self.assertEqual(ran, [("qwen", "qwen4-35b", 65536, ["x"]), ("moe", None, None, None)])
+        self.assertEqual(a.context_most, 65536)
+        self.assertEqual(mantissa.MOE_SOURCE["path"], str(mine))
+
+    def test_the_context_is_not_asked_again(self):
+        """Its own recommended one, or the one it had, and never more than what was chosen for the model before."""
+        ask = lambda most, prev=None, contexts=(8192, 16384, 32768), rec=16384: mantissa.choose_context(   # noqa: E731
+            types.SimpleNamespace(context=None, context_most=most, yes=False), prev, list(contexts), rec)
+        with patch.object(mantissa, "choose", side_effect=AssertionError("asked")):
+            self.assertEqual([ask(65536), ask(8192), ask(65536, prev=32768), ask(16384, prev=32768), ask(4096)],
+                             [16384, 8192, 32768, 16384, 8192])
+        with patch.object(mantissa, "choose", return_value=2) as choose:
+            self.assertEqual(ask(None), 32768)                                    # (nothing chosen before: asked)
+            choose.assert_called_once()
+
+    def test_only_the_file_chosen_is_taken_for_it(self):
+        """Another quant, or a fine-tune, in the folder shown is not the one being set up."""
+        chosen, other = self.dir / "a" / "gemma-Q4.gguf", self.dir / "b" / "gemma-Q8.gguf"
+        for p, size in ((chosen, 30_000_000), (other, 90_000_000)):
+            p.parent.mkdir()
+            with open(p, "wb") as f:
+                f.truncate(size)
+        with patch.object(mantissa, "gemma4_whole", lambda p: True), patch.object(mantissa, "inkling_whole", lambda p: True):
+            self.assertEqual(mantissa.gemma4_in(self.dir, "gemma-Q4.gguf", 0.03), chosen)
+            self.assertEqual(mantissa.gemma4_in(self.dir, "renamed.gguf", 0.09), other)
+            self.assertIsNone(mantissa.gemma4_in(self.dir, "gemma-Q6.gguf", 0.06))
+            self.assertIsNone(mantissa.inkling_in(self.dir, "inkling.gguf", 0.06))
 
 
 class OnTheWindowCard(unittest.TestCase):
@@ -206,6 +363,7 @@ class SetUpMoE(unittest.TestCase):
         hf.commit = lambda repo: "beef"
         hf.tree = lambda repo, sha: [{"path": n, "size": len(body), "sha256": "ab" * 32} for n in self.repo_files]
         hf.projector = hf_quant.projector
+        hf.projector_beside = lambda gguf: next(gguf.parent.glob("mmproj*"), None)
         a = types.SimpleNamespace(**{**dict(yes=True, context=None, models_dir=str(self.d / "models"), port=None,
                                             host=None, api_key=None, env=[], family="moe", setup=True), **kw})
         mantissa.MOE_SOURCE.update(v)

@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import model_api, model_pull  # noqa: E402
+from serve import model_api, model_pull, models  # noqa: E402
 from serve.server import Service  # noqa: E402
 from serve.test_models import Served, quant_cfg  # noqa: E402
 
@@ -411,7 +411,7 @@ class AddModel(Pull):
         import model_add
         got = []
 
-        def look(source, quant=None, opener=None):
+        def look(source, quant=None, opener=None, folders=True):
             got.append((source, quant))
             return dict(v or self.V)
         p = mock.patch.object(model_add, "look", look)
@@ -472,6 +472,69 @@ class AddModel(Pull):
             self.assertIsNone(model_pull.engine_missing("moe", [89]))
             self.assertIsNone(model_pull.engine_missing("moe", []))      # (no GPU readable: the setup's check says)
         self.assertIsNone(model_pull.engine_missing("qwen", [61]))
+
+    def test_a_folder_on_this_pc_lists_its_models(self):
+        """Those to pick first, then the ones in the list already, then what can't run: refused by its header, or by
+        this PC's GPU."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from test_model_add import dense, qwen3moe, whole
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp).resolve()
+            whole(d / "a-moe.gguf", *qwen3moe())
+            mine = whole(d / "b-listed.gguf", *dense())
+            whole(d / "c-new.gguf", *dense())
+            meta, t = dense()
+            whole(d / "d-unknown.gguf", dict(meta, **{"general.architecture": "newthing"}), t)
+            stop = lambda family, ccs=None: "this PC's GPU can't run its engine" if family == "moe" else None  # noqa: E731
+            with mock.patch.object(model_pull, "engine_missing", stop), \
+                    mock.patch.object(models, "files_here", lambda root: {models.file_id(mine)}):
+                s, b = self.req("POST", "/api/models/inspect", {"source": str(d)})
+            self.assertEqual((s, b["kind"]), (200, "folder"))
+            self.assertEqual([(f["name"], f["here"], f["ok"]) for f in b["files"]],
+                             [("c-new", False, True), ("b-listed", True, True), ("a-moe", False, False),
+                              ("d-unknown", False, False)])
+            self.assertEqual(b["files"][2]["problems"], ["this PC's GPU can't run its engine"])
+            self.assertIn("newthing", b["files"][3]["problems"][0])
+
+    def test_browse_opens_this_pcs_dialog(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        import pick_path
+        with mock.patch.object(pick_path, "can_pick", return_value=True), \
+                mock.patch.object(pick_path, "model", lambda start: start + "/m.gguf"):
+            self.assertEqual(self.req("POST", "/api/models/pick", {"start": "/x"}), (200, {"path": "/x/m.gguf"}))
+        with mock.patch.object(pick_path, "can_pick", return_value=False):
+            s, b = self.req("POST", "/api/models/pick", {})
+        self.assertEqual((s, b["error"]["message"]), (400, "This system has no file picker. Paste the path instead."))
+        s, _, _ = self.raw("POST", "/api/models/pick", {}, {"Origin": "http://evil.example"})
+        self.assertEqual(s, 403)
+
+    def test_no_connection_is_said_plainly(self):
+        import model_add
+        with mock.patch.object(model_add, "look", side_effect=OSError("<urlopen error [Errno 11001]>")):
+            s, b = self.req("POST", "/api/models/inspect", {"source": "x/y"})
+        self.assertEqual((s, b["error"]["message"]), (400, "Hugging Face doesn't answer. Check the connection."))
+
+    def test_a_folder_is_listed_only_on_this_pc(self):
+        import model_add
+        got = []
+        with mock.patch.object(model_add, "folder", lambda p: got.append(p)), \
+                self.assertRaisesRegex(ValueError, "only on the PC Mantissa runs on"):
+            self.svc.inspect_model(tempfile.gettempdir())                 # (as another device's request asks it)
+        self.assertEqual(got, [])
+
+    def test_the_files_of_the_models_in_the_list(self):
+        """Known by the file itself, whatever name or link leads to it."""
+        gguf = self.d / "mine" / "m.gguf"
+        gguf.parent.mkdir()
+        gguf.write_bytes(b"x")
+        cfg = json.loads(self.other.read_text())
+        cfg["args"] = [str(gguf) if str(x).endswith(".gguf") else x for x in cfg["args"]]
+        self.other.write_text(json.dumps(cfg))
+        os.link(gguf, self.d / "same.gguf")
+        (self.d / "not-it.gguf").write_bytes(b"x")
+        here = models.files_here(self.d)
+        self.assertEqual([models.file_id(self.d / n) in here for n in ("mine/m.gguf", "same.gguf", "not-it.gguf")],
+                         [True, True, False])
 
     def test_only_from_the_apps_own_page(self):
         self.look()
@@ -538,6 +601,22 @@ class OtherQuantsTest(unittest.TestCase):
                     mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus):
                 got = [m["id"] for m in model_pull.catalog(self.root, cfg, [120], other_sizes={}) if m["recommended"]]
                 self.assertEqual(got, want)
+
+    def test_a_file_too_big_for_the_pc_is_said_before_the_download(self):
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        card = lambda gb, i=0, unified=False: {"index": i, "vram_gb": gb, "arch": 86, "unified_memory": unified}   # noqa: E731
+        for ram, gpus, cfg, drive, want in ((31.6, [card(8.0)], None, "nvme", None),
+                                            (15.7, [card(8.0)], None, "nvme", "Slower on this PC: it needs 32 GB of RAM."),
+                                            (15.7, [card(8.0)], None, "hdd", "Much slower on this PC: it needs 32 GB of RAM, or an NVMe SSD."),
+                                            (15.7, [card(24.0), card(8.0, 1)], {"gpu": [1]}, "", "Slower on this PC: it needs 32 GB of RAM."),
+                                            (15.7, [], None, "", None), (15.7, [card(15.7, 0, True)], None, "", None)):
+            with self.subTest(ram=ram, gpus=gpus, drive=drive), mock.patch.object(mantissa, "mem_gb", return_value=(ram, ram)), \
+                    mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
+                    mock.patch.object(model_pull.pc_fit, "drive_kind", return_value=drive):
+                self.assertEqual(model_pull.short_of("qwen", 21.0, self.root, cfg, 19.9), want)
+                warns = {m["id"]: m["warn"] for m in model_pull.catalog(self.root, cfg, [86], other_sizes={})}
+                self.assertEqual(warns["qwen4-35b-q4_k_xl"], want)
 
     def test_inkling_where_its_engine_and_gpu_are(self):
         """Inkling 2 Mini: a model of its own (not under Qwen4's quants), offered with its engine and an RTX 30 on."""
@@ -621,17 +700,17 @@ class OtherQuantsTest(unittest.TestCase):
             (self.root / "nemo").write_bytes(b"x")
             cfg = {"installer": {"models_dir": str(self.root / "m")}}
             cat = lambda: {c["id"]: c for c in model_pull.catalog(self.root, cfg, [120], other_sizes={"qwen4-35b": 35.1})}  # noqa: E731
-            gyro = cat()["mistral-5-nano-gyro-s"]
+            gyro = cat()["mistral-5-nano"]
             self.assertEqual((gyro["key"], gyro["parts"], gyro["have"]), ("Gyro-S", {"model": 23.21, "mtp": 3.53, "images": 3.34}, []))
             self.assertEqual(gyro["choices"], {"draft": ["mtp", "none"], "images": True})
             mtp = self.root / "m" / model_pull.EXTRAS["mistral5"]["mtp"][1]
             mtp.parent.mkdir(parents=True)
             with open(mtp, "wb") as f:
                 f.truncate(1_000_000_000)                  # (a download stopped halfway)
-            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], [])
+            self.assertEqual(cat()["mistral-5-nano"]["have"], [])
             with open(mtp, "wb") as f:
                 f.truncate(3_530_000_000)
-            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], ["mtp"])
+            self.assertEqual(cat()["mistral-5-nano"]["have"], ["mtp"])
             self.assertEqual((cat()["qwen4-35b"]["key"], cat()["qwen4-35b"]["choices"]["draft"]), ("qwen4-35b", ["mtp", "none"]))
 
     def test_a_download_with_what_was_picked(self):
@@ -724,7 +803,7 @@ class OtherQuantsTest(unittest.TestCase):
                 mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
                 mock.patch.object(model_pull.pc_fit, "drive_kind", return_value="nvme"):
             warn = {c["id"]: c["warn"] for c in self.cat(ccs=(120,))}
-        self.assertIsNone(warn["mistral-5-nano-gyro-s"])
+        self.assertIsNone(warn["mistral-5-nano"])
         self.assertEqual(warn["mistral-5-nano-q8_k_xl"], "Slower on this PC: it needs 64 GB of RAM.")
         self.assertIsNone(warn["qwen4-35b-gsq-iq3_xxs"])
 

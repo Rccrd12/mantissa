@@ -73,6 +73,16 @@ class Prebuilt(unittest.TestCase):
         self.stamp.write_text(json.dumps({"src": "abc", "archs": [86], "nvcc": "/usr/bin/nvcc"}))
         self.assertEqual(mantissa.prebuilt(), {})
 
+    def test_the_server_zip_says_the_command(self):
+        """Mantissa-Server-Windows.zip has no window: setting up again is START-MANTISSA.bat --setup there."""
+        with patch.object(mantissa, "WIN", True), patch.object(mantissa, "ME", "START-MANTISSA.bat"):
+            self.assertIn("Settings > About", mantissa.setup_again())
+            self.stamp.write_text(json.dumps({**META, "package": "server"}))
+            self.assertTrue(mantissa.prebuilt())
+            self.assertEqual(mantissa.setup_again(), "START-MANTISSA.bat --setup")
+            self.assertEqual(mantissa.setup_again("inkling-2-mini"),
+                             "START-MANTISSA.bat --setup --model inkling-2-mini")
+
     def test_which_gpus_it_runs_on(self):
         runs = lambda cc: mantissa.prebuilt_runs(cc, META)   # noqa: E731
         for cc in (75, 80, 86, 87, 89, 120, 121):

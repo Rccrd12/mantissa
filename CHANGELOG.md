@@ -7,15 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.2.1 (2026-12-29)
-
-**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
-notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
-switch on says so.
-
-**The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
-under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
-average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
+## Unreleased
 
 **Long chats go on after a restart without being read again**, with Qwen4 35B A3B and Mistral 5 Nano. What the model has read
 of a chat of 4,096 tokens or more is saved on the SSD, and comes back when you open it again after a restart, an unload or
@@ -25,6 +17,148 @@ another model.
 - **Incognito chats are never saved**, and deleting a chat deletes its file.
 
 The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
+
+## 2.2.2 (2026-12-31)
+
+**Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
+up from a point close to the end. On an RTX 5070 Laptop 8 GB, a chat stopped by the loop guard goes on after 0.9 s where it
+took 11.0, reading 815 tokens again instead of 23,038.
+
+**Mistral 5 Nano is set up with AgentionAI's `Gyro-S` and a 64K context**, instead of `UD-IQ2_XXS` and 32K. On 12 texts its
+perplexity is the lowest of the three files that fit 32 GB of RAM, 8.43 against 9.07 and 9.25, at the same speed, and it is
+23.2 GB instead of 26.8. A model already set up keeps its file and its context.
+- **A 256K context starts on 8 GB with Drafting on**: the drafter is left out there by itself, where the engine closed with
+  an error. A 258,564-token text is read in 237 s and answered at 47.5 tok/s, 7 questions right out of 7, in one run.
+- **ISTA-DASLab's `GSQ-RCO-IQ2_XXS` reads a long prompt almost twice as fast**: the first word after 6,000 tokens comes in
+  3.1 s instead of 5.8.
+
+**A folder of GGUFs can be added as it is.** Models › Add a model, the setup and `--add-model` take a folder, list every
+model in it, and say why one can't run.
+
+**The setup says what stopped it, and what to do.** An NVIDIA driver too old or missing, half a model already on the PC, no
+connection, or a file that can't be read each have their own message. A file you choose is the only one set up, and only
+what is missing is downloaded. Browse picks a file or a folder.
+
+**Each model shows the thinking levels it really has.** Gemma 4 is on or off, Mistral 5 Nano has Low, High and Max, and
+Inkling 2 gets Minimal. A model that doesn't think shows none, and Recommended is the model's own sampling.
+
+**The reasoning is drawn as a trace, a bar for each step.** While the model thinks you can scroll back to its first line and
+the text stays where you are; a click on a bar goes to that step.
+
+**Tune for this PC no longer covers the app.** It runs in a card on the Models page, in the app's own colors. The status
+says Tuning with the time left on every page, and a question sent meanwhile waits and is answered when it ends. It ended in
+"The answer failed" before.
+
+**After a restart you asked for, the page goes back where it was.** Saving engine settings, a model switch or Undo this
+tuning left you on the empty home, with "Server not reachable" in red meanwhile; now it says Restarting. Opening the app
+and F5 still start on the home.
+
+**Clear chats and settings deletes what the PC kept for those chats too:** the copies of their files and the last day's
+answers. Deleting one chat takes its answers as well. Data and privacy says what stays on the PC and for how long; it said
+"The server keeps none".
+
+**Engine settings asks before it drops changes** when Esc, × or a click outside closes it. The window keeps one height, so
+its tabs no longer move under the pointer, and the GPU choice shows only with more than one GPU.
+
+**Deleting a chat asks first**, and Undo opens it again if it was the one on screen.
+
+**A question sent while another chat answers waits for its turn.** It shows in its chat with Take back, and is answered
+when the other one ends. A question left without an answer has an Answer button.
+
+**Select a part of an answer and reply to it there.** A small box opens beside the text; what you write goes as a question
+with that text quoted above it, and the message box keeps what it holds. Quoting code keeps it as code.
+
+**In the chat:**
+- A chat is dragged onto a folder in the sidebar, or out of it.
+- With a wide Preview the message box puts its text on a row of its own, where it was squeezed to a few words.
+- An incognito chat says so in a line over the message box, where a note covered the first message.
+- Pasting a picture into a model that doesn't read images says why nothing was added.
+- A chat made with Fork has its own mark in the sidebar.
+
+**On a phone** the chat has its ⋯ menu, with the title and the Preview, and the buttons under a message are larger.
+
+**On the Models page:**
+- The tuning that starts by itself is one line above the models; Cancel tuning says it won't start again by itself.
+- The model running here shows when it was tuned and what that gained.
+- A model with missing files has the button that repairs it, or this system's command.
+- A tuning with nothing to try says so, where it said the defaults were already the fastest.
+
+**In Settings:** Engines is part of About and updates, and what happens while you chat moved from Appearance to Chat
+defaults. Search offers only the settings this PC and model have. The model has the same name on every page.
+
+**Mantissa for Windows also comes without its window.** `Mantissa-Server-Windows.zip` has the same compiled engines and
+server for a terminal, Open WebUI or a launcher of your own: extract it and run `START-MANTISSA.bat` with the options of
+`mantissa.py`. It opens no browser and never waits for a key.
+[How to use it](docs/WINDOWS.md#from-a-terminal-without-the-window).
+
+**A benchmark in the app.** Benchmark, on the running model on the Models page, measures the tokens your PC writes and reads
+in a second. It takes about two minutes: code, JSON, a chat and a story three times each, then a long document. Every mark
+on the page is a token, white when the model wrote it and coral when the drafter guessed it. It runs with your own settings
+and sampling, so it can be lower than the tables in the docs, which use temperature 0. A question in a chat goes first. The
+result can be saved as an image or copied as text, and nothing is sent anywhere.
+
+**Notifications in Mantissa for Windows carry its name and icon**, where they said 127.0.0.1. A click opens the chat.
+
+**Qwen4 reads a video with the time of each frame**, and the context meter counts pictures and videos exactly.
+
+**In a container Mantissa counts only the CPUs it may use**, in every engine. The Windows installer asks for 16 GB of RAM or
+more, with 32 recommended.
+
+**Each engine picks its CPU threads from the CPU.** Until now some numbers were those of one laptop, a Core Ultra 9 285H.
+Mistral 5 Nano took 8 threads on every PC: it now takes the fast cores and a quarter of the efficiency ones, or every core
+of a CPU without them. Gemma 4 and the MoE engine no longer leave half of a CPU without Hyper-Threading unused, 5 threads
+instead of 3 on a Core i5-9400F. Qwen4 counts the fast cores of every hybrid CPU. The laptop keeps the counts it had; the
+others are worked out from its measures, not measured.
+
+**Tune for this PC reaches more models and PCs.**
+- **Qwen4 is offered it on an RTX 20 or 40**, where its engine doesn't share the missing experts with the PCIe link by
+  itself.
+- **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
+
+**Tune for this PC finds the right number of CPU threads more often.**
+- **The fast cores alone are tried** on a Core i9 or a Core Ultra 9 285K, and one of the two L3 caches on a Ryzen 9 with 12 or
+  16 cores: 5 threads on a Ryzen 9 7900, where it tried 11, 7 and 6. Not measured on those CPUs yet.
+- **The best number is started and measured again** before it is kept. Two starts of the engine can differ by 10%, and in a
+  simulation of such starts with every number equally fast, one won by chance in 6% of the tunings instead of 21%.
+- **A number of threads that does not start is left out.** It ended the tuning, and what was already confirmed was lost.
+- **After an update the Models page says when a tuning is from another version**, because a value it kept stays fixed.
+
+The first two ideas are from [Wizza Engine](https://github.com/siriwiz/wizza-engine) (MIT).
+
+**A file too big for the PC says so before the download** in Add a model and in the setup too, as the Models page does:
+slower, much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
+
+**An RTX 30 writes faster**, measured on a rented RTX 3070 with 8 GB.
+- **Mistral 5 Nano about twice as fast**, 40-45 tok/s to 79-86, with the path that was only on with an RTX 50. llama.cpp
+  writes 51 on the same file there.
+- **Qwen4 35B A3B shares the missing experts with the PCIe link**, as on an RTX 50: 109 to 115 tok/s with a server's
+  processor, 90 to 119 with five of its threads, as on a CPU of six cores. With DFlash 2 the CPU still computes them alone.
+
+On an RTX 20 or 40 both stay off until they are measured there: `NEMO_STEP=1` and `MANTISSA_LINK=1` try them, and
+`.github/gpu-older-cards.sh` measures them on a rented card.
+
+**Gemma 4 and GLM-4.7-Flash read a prompt sooner.** On an RTX 5070 Laptop 8 GB, GLM-4.7-Flash's first word after 1,600
+tokens comes in 0.68 s instead of 0.82, and Gemma 4's after 400 in 0.29 s instead of 0.34. GLM's first long prompt no longer
+takes longer than the next ones.
+
+**GLM-4.7-Flash, DeepSeek V3 and other files with an MTP block of their own draft with it again.** GLM writes 13 to 20%
+faster with it on an RTX 5070 Laptop 8 GB: 2.2.0 turned it off for a loss that was an error of its attention, fixed
+since. The Models page has Drafting for them.
+
+**A work note for long jobs with files.** The model keeps the goal, what not to do, what is done, what was tried and didn't
+work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
+chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
+instructions › Work note turns it off.
+
+## 2.2.1 (2026-12-29)
+
+**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
+notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
+switch on says so.
+
+**The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
+under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
+average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
 
 **The Models page lists every quant Mantissa's own engines read, by level.** A model opens on Q1, Q2, Q3 and so on, each
 with its files' sizes and whether they are too large for this PC. A level shows one file first and the others with Show

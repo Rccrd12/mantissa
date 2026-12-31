@@ -1,7 +1,8 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
-import {api, ctxfmt, esc, fmt, headers, signInAgain} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
+import {api, ctxfmt, esc, fmt, headers, nameOf, signInAgain} from "./lib.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, levelFor, loadPrefs, modelId, newModelCheck, reloadHere,
+        setFamily, syncRecommendedPreset, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
 let onHealth = () => {};
@@ -15,12 +16,14 @@ export async function loadHealth() {
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
-    setFamily(h.model);                            // (its thinking levels: Inkling's are not Qwen's)
-    if (THINKING.includes(d.reasoning_effort)) DEFAULTS.thinking = d.reasoning_effort;   // (the run config's level)
+    setFamily(h.model, h.thinking_levels);         // (its thinking levels: from the server's template, else its family)
+    const eff = levelFor(d.reasoning_effort);
+    if (eff) DEFAULTS.thinking = eff;              // (the run config's level, mapped to this model's own)
     if (d.temperature !== undefined) DEFAULTS.temperature = d.temperature;
     if (d.top_p !== undefined) DEFAULTS.top_p = d.top_p;
     if (d.temperature !== undefined || d.top_k !== undefined) DEFAULTS.top_k = d.top_k !== undefined ? d.top_k : 0;
     if (d.temperature !== undefined || d.min_p !== undefined) DEFAULTS.min_p = d.min_p !== undefined ? d.min_p : 0;
+    syncRecommendedPreset();
     const was = P.thinking;                        // (the level the empty chat on screen took from the defaults)
     const switched = newModelCheck();              // another model than last time: its own standard parameters
     loadPrefs();                                   // each model keeps its own (Inkling's are not Qwen's)
@@ -29,7 +32,7 @@ export async function loadHealth() {
       S.current.thinking = P.thinking;
       S.current.thinkingFor = modelId();
     }
-    if (switched) toast("info", `${h.model_label || h.model}: its own settings`, "A new model starts at its standard " +
+    if (switched) toast("info", `${nameOf(h)}: its own settings`, "A new model starts at its standard " +
                         "parameters and thinking level; change them in Settings › Chat defaults.", 6000);
     emit();
     onHealth();
@@ -58,7 +61,7 @@ export const reqAll = {on: false};       // the request table: the last 12, or e
 // `hw=0` while the page shows no hardware numbers (the chat, or the window hidden): the server then leaves the GPU alone
 // when nothing runs (serve/telemetry.py, Telemetry.quiet) - its readings, once a second, made the desktop stutter
 export const looksAtHardware = (s = S, hidden = document.hidden) =>
-  !hidden && (s.view === "monitor" || s.view === "models" || !!s.settings);
+  !hidden && (s.view === "monitor" || s.view === "models" || s.view === "benchmark" || !!s.settings);
 export const metricsUrl = (all, look) => "metrics" + ((q) => (q ? `?${q}` : ""))(
   [all && "requests=all", !look && "hw=0"].filter(Boolean).join("&"));
 export async function poll() {
@@ -91,6 +94,33 @@ export async function poll() {
   setTimeout(poll, document.hidden ? 5000 : 1000);               // a hidden tab looks five times less often
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) emit(); });
+
+// ------------------------------------------------------------------ Tune for this PC, while it runs (metrics' live.tuning)
+// {left_s: the seconds it still takes, null until it knows; auto: started by itself, so a question stops it}
+export const tuneLeft = (t) => (!t || t.left_s == null ? "" : t.left_s < 60 ? "under 1 min left" : `${Math.round(t.left_s / 60)} min left`);
+// the one a question waits for (the user started it): chats.js answer
+export const tuningNow = () => {
+  const t = S.conn === "ok" && S.metrics && S.metrics.live && S.metrics.live.tuning;
+  return t && !t.auto ? t : null;
+};
+
+// whether this is Mantissa for Windows' window, and the PC's system: asked once
+export async function loadApp() {
+  if (S.app) return S.app;
+  try { S.app = await api("api/app"); emit(); } catch (e) { /* (not known: nothing that depends on it shows) */ }
+  return S.app;
+}
+// Mantissa for Windows' window: the first-start setup again (Settings > About, and a model with files missing)
+export async function runSetup() {
+  const ok = await confirmDialog("Set Mantissa up again?",
+    "<p>The model closes and the first-start setup opens here. Nothing downloads without asking.</p>" + (S.busy ? "<p>The current answer stops.</p>" : ""), "Set up again");
+  if (!ok) return;
+  try { await api("api/app/setup", {method: "POST", body: {}}); }
+  catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
+  S.hint = "The setup is starting…";
+  emit();
+  toast("info", "Setting Mantissa up again", "It opens here in a few seconds.", 10000);
+}
 
 // ------------------------------------------------------------------ Monitor figures that are computed (unit-tested)
 // The Speculation card: which drafters the engine runs with (the server's engine.speculation, empty: none) and how many of
@@ -341,7 +371,7 @@ export async function reloadWhenBack() {
     await new Promise((res) => setTimeout(res, 2000));
     try {
       const r = await fetch("health", {cache: "no-store"});
-      if (r.ok && (down || i > 10)) { location.reload(); return; }
+      if (r.ok && (down || i > 10)) { reloadHere(); return; }
     } catch (e) { down = true; }
   }
 }
@@ -398,7 +428,8 @@ export async function loadShared() {
   } catch (e) { /* an older server: the switch just stays off */ }
 }
 export function sharedDefaults(s) {
-  const d = {reasoning_effort: s.thinking, temperature: +s.temperature};
+  const d = {temperature: +s.temperature};
+  if (THINKING.length) d.reasoning_effort = s.thinking;
   // (top-k and min-p even when off: 0 - an app's request then gets no cut, not the run config's)
   if (+s.temperature > 0) Object.assign(d, {top_p: +s.top_p, top_k: Math.max(0, +s.top_k || 0), min_p: Math.max(0, +s.min_p || 0)});
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
@@ -433,7 +464,7 @@ export async function loadUpdate(force = false) {
 }
 import {store} from "./lib.js";
 
-// Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
+// Settings > About and updates: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
 // hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update, or its first
 // install (picker.js), as it runs
 let enginesTimer = 0;
@@ -460,12 +491,12 @@ export function newerLlama() {
   const l = S.engines && S.engines.llama;
   return l && l.newer && l.latest && !(l.state && l.state.state === "updating") ? l.latest : null;
 }
-// a newer llama.cpp said once, in a corner note that opens Settings > Engines (its dot there stays)
+// a newer llama.cpp said once, in a corner note that opens Settings > About and updates (its dot there stays)
 export function announceEngines() {
   const v = newerLlama();
   if (!v || store.get("engine-told") === v.tag) return;
   store.set("engine-told", v.tag);
-  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "engines"; emit(); }});
+  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "about"; emit(); }});
 }
 export async function updateLlama() {
   try { await api("api/engines", {method: "POST", body: {}}); }
@@ -532,7 +563,7 @@ export async function watchUpdate(to) {
     }
     if (h.version === to) {
       toast("success", `Updated to v${to}`, "Reloading the page…", 4000);
-      setTimeout(() => location.reload(), 1200);
+      setTimeout(reloadHere, 1200);
       return;
     }
     if (h.status === "updating") continue;

@@ -87,7 +87,8 @@ void restore_thread_affinity(long long previous);
 
 class ExpertPool {
 public:
-    /// `n_workers <= 0` means "every physical core except the first".  Workers are pinned to physical cores
+    /// `n_workers <= 0`: every physical core but the first, fewer on a hybrid CPU (strata::platform::pool_workers).
+    /// Workers are pinned to physical cores
     /// (minus core 0 by default) and each owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// **`host_works` PUTS THE HOST THREAD INTO THE DRAIN (R2.2's FIRST HALF).**

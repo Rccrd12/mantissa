@@ -132,6 +132,34 @@ class StreamJobFiles(StreamJobs.__bases__[0]):
         self.assertEqual(self.restart(), 1)                      # (only the other answer)
         self.assertNotIn("chatcmpl-inc", S.JOBS)
 
+    def test_a_deleted_chat_s_answers_go_with_it(self):
+        # Data and privacy's Clear, and Delete chat (2026-12-31): the answers kept for a day outlived the chat
+        for jid, chat in (("chatcmpl-c1", "one"), ("chatcmpl-c2", "two")):
+            job = S.StreamJob(jid, chunks(20), threading.Event(), chat=chat)
+            S.jobs_put(job)
+            self.assertTrue(StreamJobs.wait_done(self, job))
+        time.sleep(0.05)
+        self.assertEqual(self.restart(), 2)                      # (a restart keeps whose each is, and not as a chunk)
+        self.assertEqual((S.JOBS["chatcmpl-c1"].chat, len(S.JOBS["chatcmpl-c1"].items)), ("one", 20))
+        S.jobs_forget_chat("one")
+        self.assertEqual([f.stem for f in self.dir.glob("*.jsonl")], ["chatcmpl-c2"])
+        self.assertEqual(list(S.JOBS), ["chatcmpl-c2"])
+        # one still running stops, and writes no file again
+        cancel, go = threading.Event(), threading.Event()
+
+        def slow():
+            yield {"id": "x"}
+            go.wait(5)
+            yield {"id": "x"}
+        job = S.StreamJob("chatcmpl-c3", slow(), cancel, chat="two")
+        S.jobs_put(job)
+        S.jobs_forget_chat("two")
+        self.assertTrue(cancel.is_set())
+        go.set()
+        self.assertTrue(StreamJobs.wait_done(self, job))
+        time.sleep(0.05)
+        self.assertEqual(list(self.dir.glob("*.jsonl")), [])
+
     def test_an_answer_cut_by_a_stop_comes_back_with_a_note(self):
         f = self.dir / "chatcmpl-cut.jsonl"
         f.write_text('{"id": "x", "i": 0}\n{"id": "x", "i": 1}\n{"id": "x", "i"', encoding="utf-8")   # torn last line

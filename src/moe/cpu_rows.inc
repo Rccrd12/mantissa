@@ -183,10 +183,56 @@ RK_ATTR static void RK(row_q6k)(const uint8_t* row, const Q8* const* xs, float* 
     RK_EACH(RK_ONE)
 #undef RK_ONE
 }
+
+// Gyro's trellis types (tq_rows.hpp): blocks of 128 weights, a scale each, their steps read from the codebook by a gather, or
+// by plain loads (LOADS) sixteen blocks ahead of their products.  The same bits either way
+template <int TYPE, int NX, bool LOADS>
+RK_ATTR static void RK(row_tq)(const uint8_t* row, const Q8* const* xs, float* o) {
+    namespace tq = strata::kernels::cpu::tq;
+    constexpr int BB = (int) strata::kernels::tq_block_bytes(TYPE), AHEAD = 16;
+    const int nb = xs[0]->n / tq::kBlock;
+    const int* tab = (const int*) tq::state_table();
+    const tq::Shuffle<TYPE> sh;
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    const Q8 &x0 = *xs[0], &x1 = *xs[NX > 1 ? 1 : 0], &x2 = *xs[NX > 2 ? 2 : 0], &x3 = *xs[NX > 3 ? 3 : 0];
+    const int8_t *q0 = x0.q.data(), *q1 = x1.q.data(), *q2 = x2.q.data(), *q3 = x3.q.data();
+    const float *d0 = x0.d.data(), *d1 = x1.d.data(), *d2 = x2.d.data(), *d3 = x3.d.data();
+    alignas(32) uint32_t w4[LOADS ? AHEAD * 32 : 8];
+    const uint8_t* p = row;
+    for (int b = 0; b < nb; ++b, p += BB) {
+        if (LOADS && b % AHEAD == 0) tq::blocks_by_loads<TYPE>(row, b, nb - b < AHEAD ? nb - b : AHEAD, w4);
+        const __m256i* ready = (const __m256i*) (w4 + (LOADS ? b % AHEAD * 32 : 0));
+        const __m256 d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(word(p))));
+#define RK_PART(C) { \
+        const __m256i w = LOADS ? _mm256_load_si256(ready + C) : sh.template weights<C>(tab, p + 2), c = _mm256_sign_epi8(w, w); \
+        const size_t at = (size_t) b * 4 + C; \
+        RK_EACH(RK_ONE) }
+#define RK_ONE(T) { \
+        const __m256i q = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q##T + at * 32)), w); \
+        a##T = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_broadcast_ss(d##T + at)), _mm256_cvtepi32_ps(RK_DOT(c, q)), a##T); }
+        RK_PART(0)
+        RK_PART(1)
+        RK_PART(2)
+        RK_PART(3)
+#undef RK_ONE
+#undef RK_PART
+    }
+#define RK_ONE(T) o[T] = hsum(a##T) * tq::kScale;
+    RK_EACH(RK_ONE)
+#undef RK_ONE
+}
 #undef RK_EACH
 
 template <int NX>
 static RowFn RK(row_of)(int type) {
+    if (strata::kernels::tq_type(type)) {
+        const bool loads = book_by_loads();
+#define RK_TQ(TYPE) case TYPE: return loads ? RK(row_tq)<TYPE, NX, true> : RK(row_tq)<TYPE, NX, false>;
+        switch (type) {
+        RK_TQ(144) RK_TQ(145) RK_TQ(146) RK_TQ(147) RK_TQ(148) RK_TQ(149) RK_TQ(150) RK_TQ(151)
+        }
+#undef RK_TQ
+    }
     switch (type) {
     case 2: return RK(row32)<2, NX>;
     case 3: return RK(row32)<3, NX>;

@@ -298,6 +298,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
 endif()
 
+# ---- cpu_threads_test ------------------------------------------------------
+# How many CPU threads each engine takes by default (strata/platform/cpu_threads.hpp), on other CPUs' core counts.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/cpu_threads_test.cpp")
+  add_executable(cpu_threads_test EXCLUDE_FROM_ALL tests/platform/cpu_threads_test.cpp)
+  target_include_directories(cpu_threads_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(cpu_threads_test PRIVATE strata_warnings)
+  find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(cpu_threads_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME cpu_threads_test COMMAND cpu_threads_test)
+endif()
+
 # ---- ik2_cpu_test ----------------------------------------------------------
 # mantissa-ik2's CPU lane (src/ik2/ik2_cpu*.cpp) on synthetic NVFP4 experts, host code only: the rows with the 16-bit
 # activation against the scalar ones, a batch through the pool.  "ik2_cpu_test bench [threads]" measures its speed.
@@ -315,11 +328,12 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
   set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# ---- moe_read_ahead_test, moe_prompt_groups_test, moe_prompt_split_test, moe_incoming_test, moe_answer_slot_test ------
+# ---- moe_read_ahead_test, moe_prompt_groups_test, moe_prompt_split_test, moe_layer_split_test, moe_incoming_test,
+# moe_answer_slot_test
 # The engines' shared parts (include/strata/moe/): what a prompt asks of the file ahead of use, and how the cache forgets
-# a prompt; a prompt's experts cut into launches; which of them the CPU computes; a written token's experts read from the
-# file; the checkpoints an answer leaves.  Host code only.
-foreach(_t read_ahead prompt_groups prompt_split incoming answer_slot)
+# a prompt; a prompt's experts cut into launches; which of them the CPU computes (two engines' ways); a written token's experts
+# read from the file; the checkpoints an answer leaves.  Host code only.
+foreach(_t read_ahead prompt_groups prompt_split layer_split incoming answer_slot)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe/${_t}_test.cpp")
     add_executable(moe_${_t}_test EXCLUDE_FROM_ALL tests/moe/${_t}_test.cpp)
     target_include_directories(moe_${_t}_test PRIVATE include)

@@ -35,6 +35,16 @@ def quota(mount: str = "/sys/fs/cgroup", groups: str = "/proc/self/cgroup") -> i
     return max(1, int(least)) if least else 0
 
 
+def stopped_s(mount: str = "/sys/fs/cgroup") -> float:
+    """How long the quota has kept this container's threads stopped so far, summed over the processors, in seconds."""
+    for at, key, unit in ((f"{mount}/cpu.stat", "throttled_usec", 1e6), (f"{mount}/cpu/cpu.stat", "throttled_time", 1e9)):
+        try:
+            return next(int(x.split()[1]) / unit for x in Path(at).read_text().splitlines() if x.startswith(key + " "))
+        except (OSError, StopIteration, ValueError):
+            pass
+    return 0.0
+
+
 def allowed() -> list:
     """The processors this process may run on; [] where the system doesn't say (Windows)."""
     try:

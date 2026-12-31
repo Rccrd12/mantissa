@@ -1,6 +1,7 @@
 // head_passes_test.cpp - the vocabulary's matrix in two passes (head_passes.cuh) on the CPU (tests/cuda_on_cpu.hpp): every word
 // asked for has the bits of native_mmvq's sum over its 128 threads, `want` words or more are kept with the best 64 among
-// them, the counts are 0 again for the next call, and a row read back is the file's.  No GPU needed.
+// them, the counts are 0 again for the next call, and a row read back is the file's; laid out in
+// place, or with the low bits apart.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 
 #define STRATA_PDL_ENTRY()
@@ -125,7 +126,7 @@ template <class F> static float native(const uint8_t* row, const Q81* x, int nsb
     return v[0];
 }
 
-template <class F, int NC> static void test(int nsb, int N, int want) {
+template <class F, int NC> static void test(int nsb, int N, int want, bool apart) {
     const size_t row = (size_t) nsb * F::BYTES;
     Vec<uint8_t> file(row * N);
     for (size_t b = 0; b < file.size(); b += F::BYTES) block<F>(file.data() + b);
@@ -144,9 +145,12 @@ template <class F, int NC> static void test(int nsb, int N, int want) {
     Vec<uint8_t> tiles = file;
     CHECK(sizeof cpu_shared >= tile_bytes<F>(nsb) && sizeof cpu_shared >= rough_shared(NC, nsb) && sizeof cpu_shared >= exact_shared(NC, nsb));
     CHECK(tile_bytes<F>(nsb) * (N / ROWS) == tiles.size());
-    launch(N / ROWS, 1, 256, [&] { k_lay<F>((const uint4*) tiles.data(), (uint4*) tiles.data(), nsb); });
+    // in place, or the low bits apart
+    Vec<uint4> front((size_t) high_words<F>(nsb) * (N / ROWS)), rest((size_t) low_words<F>(nsb) * (N / ROWS));
+    CHECK(high_words<F>(nsb) + low_words<F>(nsb) == (int) (tile_bytes<F>(nsb) / 16));
+    const Mat w = apart ? Mat{front.data(), rest.data(), high_words<F>(nsb), low_words<F>(nsb)} : whole<F>(tiles.data(), nsb);
+    launch(N / ROWS, 1, 256, [&] { k_lay<F>((const uint4*) tiles.data(), w, nsb); });
     Vec<uint32_t> count(COUNTS);
-    const auto* w = (const uint4*) tiles.data();
     Vec<float> rough((size_t) NC * N, 1e30f);
     launch(2, 1, 256, [&] { k_rough<F, NC>(w, x.data(), nsb, N, rough.data(), count.data()); });
     CHECK(std::accumulate(count.begin(), count.end(), 0u) == (uint32_t) NC * N);
@@ -174,7 +178,7 @@ template <class F, int NC> static void test(int nsb, int N, int want) {
                 kept += here;
                 few += here < n;
             }
-            const bool ok = other == 0 && few == 0 && lost == 0 && (n == N || kept < (long) NC * N) && miss < 0.2 * size;
+            const bool ok = other == 0 && few == 0 && lost == 0 && (n == N || kept < (long) NC * N) && miss < 0.02 * size;
             std::printf("type %2d, %4d wide, %d columns, %4d of %d words%s: %ld kept, %ld with other bits, %ld of the best 8 lost, "
                         "the rough scores off by %.2f%s\n", F::TYPE, nsb * 256, NC, n, N, keep ? ", the rough kept" : "", kept / NC, other, lost,
                         std::sqrt(miss / size), ok ? "" : "  <-- FAIL");
@@ -194,14 +198,16 @@ template <class F, int NC> static void test(int nsb, int N, int want) {
 }
 
 int main() {
-    test<Q8, 1>(11, 32 * 9, 64);
-    test<Q8, 5>(11, 32 * 9, 64);
-    test<Q8, 8>(4, 32 * 6, 40);
-    test<Q6, 1>(8, 32 * 9, 64);
-    test<Q6, 3>(11, 32 * 6, 40);
-    test<Q6, 5>(8, 32 * 6, 40);
-    test<Q5, 2>(8, 32 * 9, 64);
-    test<Q5, 4>(11, 32 * 6, 40);
+    for (const bool apart : {false, true}) {
+        test<Q8, 1>(11, 32 * 9, 64, apart);
+        test<Q8, 5>(11, 32 * 9, 64, apart);
+        test<Q8, 8>(4, 32 * 6, 40, apart);
+        test<Q6, 1>(8, 32 * 9, 64, apart);
+        test<Q6, 3>(11, 32 * 6, 40, apart);
+        test<Q6, 5>(8, 32 * 6, 40, apart);
+        test<Q5, 2>(8, 32 * 9, 64, apart);
+        test<Q5, 4>(11, 32 * 6, 40, apart);
+    }
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

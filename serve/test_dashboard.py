@@ -77,6 +77,65 @@ class Dashboard(unittest.TestCase):
         s, _, b = self.req("GET", "/health")
         self.assertIs(json.loads(b)["history_thinking"], False)
 
+    def test_health_thinking_levels(self):
+        """/health reports the exact thinking levels each template acts on, and normalizes defaults.reasoning_effort."""
+        # Qwen3.8 (serve/chat_template.jinja): Off + low / medium / xhigh
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "medium", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "medium")
+        # Qwen4: Off + low / high / xhigh
+        self.svc.template = ChatTemplate(ROOT / "serve/fixtures/qwen4_35b/chat_template.jinja")
+        self.svc.default_effort = "xhigh"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "high", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "xhigh")
+        # Inkling 2: Off + minimal / low / medium / high / xhigh (deduplicating max == xhigh)
+        self.svc.template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
+        self.svc.default_effort = "auto"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "minimal", "low", "medium", "high", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "auto")
+        # Gemma 4: binary Off / On (a config's "high" becomes "on", "none" stays "none")
+        self.svc.template = ChatTemplate(ROOT / "tools/gemma4/chat_template.jinja")
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "on"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "on")
+        self.svc.default_effort = "none"
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["defaults"]["reasoning_effort"], "none")
+        # Proprietary thinking tag without <think> or reasoning_effort: discovered via enable_thinking probe
+        prop = Path(self.tmp.name) / "prop.jinja"
+        prop.write_text("{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<reason>{% endif %}",
+                        encoding="utf-8")
+        self.svc.template = ChatTemplate(prop)
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["thinking_levels"], ["none", "on"])
+        # Future model with a custom effort name ("ultra"): discovered by probe, accepted in chat & /settings
+        ultra = Path(self.tmp.name) / "ultra.jinja"
+        ultra.write_text(
+            "{% set e = reasoning_effort if reasoning_effort in ('low', 'high', 'ultra') else 'high' %}"
+            "{% if enable_thinking is not defined or enable_thinking %}EFF={{ e }}|{% endif %}"
+            "{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+        self.svc.template = ChatTemplate(ultra)
+        self.svc.default_effort = "ultra"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "high", "ultra"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "ultra")
+        s, _, b = self.req("POST", "/v1/chat/completions",
+                           {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "ultra"})
+        self.assertEqual(s, 200)
+        s, _, _ = self.req("POST", "/v1/chat/completions",
+                           {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"})
+        self.assertEqual(s, 400)
+        # Non-thinking template: empty list and no reasoning_effort default
+        plain = Path(self.tmp.name) / "plain.jinja"
+        plain.write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+        self.svc.template = ChatTemplate(plain)
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], [])
+        self.assertNotIn("reasoning_effort", h["defaults"])
+
     def test_context_range(self):
         s, _, b = self.req("GET", "/api/context")
         j = json.loads(b)
@@ -818,6 +877,47 @@ console.log(JSON.stringify([{seconds: 441}, {seconds: 50}, {seconds: null}].map(
         self.assertEqual(got, [f"Gemma 4 26B-A4B may answer faster after {t} of measuring."
                                for t in ("about 7 minutes", "about 1 minute", "a few minutes")])
 
+    def test_a_reply_quotes_the_text_selected(self):
+        got = self.node("""
+const r = await import(web + "/reply.js");
+const q = [r.quoted("one\\n\\n\\n\\ntwo\\n"), r.quoted("a = 1\\n  b = 2", true), r.quoted("len(x)", true), r.quoted("a `b` c", true),
+           r.quoted("```\\nx\\n```", true)];
+console.log(JSON.stringify({q, said: [...q.map((x) => r.said(x + "\\n\\nwhy?")), r.said("> only a quote"), r.said("plain\\n> later"), r.said("")]}));""")
+        self.assertEqual(got["q"], ["> one\n>\n> two", "```\na = 1\n  b = 2\n```", "> `len(x)`", "> `` a `b` c ``",
+                                    "````\n```\nx\n```\n````"])
+        self.assertEqual(got["said"], ["why?"] * 5 + ["> only a quote", "plain\n> later", ""])
+
+    def test_a_reply_leaves_the_message_box_as_it_is(self):
+        got = self.node("""
+const {S} = await import(web + "/state.js");
+const ch = await import(web + "/chats.js");
+document.getElementById = () => null;
+const out = {}, wait = () => new Promise((ok) => setTimeout(ok, 5));
+const other = {id: "o", title: "Other", messages: []};
+S.current = {id: "c", title: "T", messages: [{id: "1", role: "user", text: "q"}, {id: "2", role: "assistant", text: "a"}]};
+S.chats = [S.current, other];
+S.draft = "mine";
+S.busy = {chat: other};                             // (another chat answers: it waits, and a second one joins it)
+out.sent = [ch.sendReply("> a\\n\\none")]; await wait();
+out.sent.push(ch.sendReply("> b\\n\\ntwo")); await wait();
+out.waits = [S.waits.length, S.current.messages.length, S.current.messages[2].text, S.draft];
+S.waits = []; S.current.messages.pop();
+S.busy = {chat: S.current};                         // (this chat answers: at the next step)
+out.sent.push(ch.sendReply("> a\\n\\nthree")); await wait();
+out.queue = [ch.queueOf().map((x) => x.text), S.current.messages.length, S.draft];
+S.busy.stopping = true;
+out.refused = [ch.sendReply("x")];
+S.busy = null; S.compacting = {chat: S.current};
+out.refused.push(ch.sendReply("x"));
+S.compacting = null; S.reload = {}; out.refused.push(ch.sendReply("x"));
+S.reload = null; S.editIndex = 0; out.refused.push(ch.sendReply("x"));
+console.log(JSON.stringify(out));
+process.exit(0);""")
+        self.assertEqual(got["sent"], [True, True, True])
+        self.assertEqual(got["waits"], [1, 3, "> a\n\none\n\n> b\n\ntwo", "mine"])
+        self.assertEqual(got["queue"], [["> a\n\nthree"], 2, "mine"])
+        self.assertEqual(got["refused"], [False] * 4)
+
     def test_the_model_names_a_chat_from_its_start(self):
         got = self.node("""
 const cn = await import(web + "/chat-names.js");
@@ -936,7 +1036,7 @@ for (const model of ["qwen4-35b-a3b", "inkling-2"]) {
 }
 console.log(JSON.stringify(out));""")
         self.assertEqual([lv for lv, _ in got["qwen4-35b-a3b"]], ["none", "low", "high", "xhigh"])
-        self.assertEqual(len(got["inkling-2"]), 5)
+        self.assertEqual(len(got["inkling-2"]), 6)
         for model, levels in got.items():
             n = len(levels)
             for i, (lv, pill) in enumerate(levels):
@@ -1203,23 +1303,177 @@ console.log(JSON.stringify(out));""")
         for n in ("mistral", "gemma"):                                    # (each one there to be served)
             self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
+    def test_one_name_for_the_model_on_every_page(self):
+        # the model as Models writes it, and its files' quant; a file of this PC keeps its whole name
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const say = (h) => [lib.nameOf(h), lib.quantOf(h), lib.fullNameOf(h)];
+console.log(JSON.stringify([say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · unsloth UD-Q4_K_S"}),
+  say({model: "glm-4.7-flash", model_shown: "GLM-4.7-Flash", model_label: "GLM-4.7-Flash · someone Q4_K_M"}),
+  say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · local My Mix.gguf"}), say({model: "inkling-2", model_label: null})]));""")
+        self.assertEqual(got, [["Qwen4 35B A3B", "UD-Q4_K_S", "Qwen4 35B A3B · UD-Q4_K_S"],
+                               ["GLM-4.7-Flash", "Q4_K_M", "GLM-4.7-Flash · Q4_K_M"],
+                               ["Qwen4 35B A3B", "My Mix.gguf", "Qwen4 35B A3B · My Mix.gguf"], ["Inkling 2", "", "Inkling 2"]])
+
+    def test_the_search_offers_only_the_settings_there_are(self):
+        # the window's own settings in the window, the thinking budget with a model that has one; the moved ones where they are
+        got = self.node("""
+const cm = await import(web + "/commands.js"), S = st.S;
+S.current = {messages: []};
+const find = (q) => { const f = cm.findCommands(q); return [...f.named, ...f.others].map((x) => [x.label, x.sub]); };
+const out = {browser: [find("keep running"), find("thinking budget")]};
+S.app = {window: true}; S.thinkBudget = {supported: true, budget: 0};
+out.window = [find("keep running"), find("thinking budget")];
+out.moved = [find("open the preview"), find("long pasted"), find("llama")];
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["browser"], [[], []])
+        self.assertEqual([[x[0] for x in f] for f in got["window"]], [["Keep running in the background"], ["Thinking budget"]])
+        self.assertEqual(got["moved"], [[["Open the Preview by itself", "Chat defaults"]],
+                                        [["Turn long pasted text into a file", "Chat defaults"]], [["llama.cpp", "About and updates"]]])
+
+    def test_a_tuning_with_nothing_to_try_says_so(self):
+        got = self.node("""
+const m = await import(web + "/models.js");
+const t = {time: 1, tried: [], settings: {}, date: "Dec 31"};
+console.log(JSON.stringify([m.nothingToTune(t), m.nothingToTune({...t, tried: [{}]}), m.nothingToTune({...t, failed: true}), m.nothingToTune(null)]));""")
+        self.assertEqual(got, [True, False, False, False])
+
     def test_inkling_its_five_efforts(self):
-        # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
-        # level is Off; its name as people write it
+        # Inkling 2 ("inkling-2"): Off and the efforts minimal / low / medium / high / xhigh, High its default; the
+        # fastest Turbo level is Off; its name as people write it
         got = self.node("""
 const lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
 st.setFamily("inkling-2");
 st.S.health = {model: "inkling-2"};
 const out = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, titles: Object.keys(st.thinkTitles()),
-             nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+             nearest: ["none", "auto", "minimal", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
              fastest: tc.fastestThinking(st.THINKING), name: lib.modelName("inkling-2"), qwen: lib.modelName("qwen4-35b-a3b")};
 console.log(JSON.stringify(out));""")
-        self.assertEqual(got["levels"], ["none", "low", "medium", "high", "xhigh"])
+        self.assertEqual(got["levels"], ["none", "minimal", "low", "medium", "high", "xhigh"])
         self.assertEqual(got["dflt"], "high")
-        self.assertEqual(sorted(got["titles"]), ["high", "low", "medium", "none", "xhigh"])
-        self.assertEqual(got["nearest"], ["none", None, "low", "medium", "high", "xhigh", "xhigh"])
+        self.assertEqual(sorted(got["titles"]), ["high", "low", "medium", "minimal", "none", "xhigh"])
+        self.assertEqual(got["nearest"], ["none", None, "minimal", "low", "medium", "high", "xhigh", "xhigh"])
         self.assertEqual(got["fastest"], "none")
         self.assertEqual((got["name"], got["qwen"]), ("Inkling 2", "Qwen4 35B A3B"))
+
+    def test_gemma4_mistral5_and_server_thinking_levels(self):
+        # Gemma 4 has only Off / On, Mistral 5 has Off / Low / High / Max, and /health thinking_levels overrides the
+        # fallback (including [] for non-thinking models)
+        got = self.node("""
+const mem = new Map();
+globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
+                           removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
+const out = {};
+st.S.health = {model: "gemma-4-26b-a4b"};
+st.setFamily("gemma-4-26b-a4b"); st.loadPrefs();
+out.gemma = {
+  family: st.familyOf("gemma-4-26b-a4b"),
+  levels: st.LEVELS.map((l) => l.id),
+  binary: st.isBinaryThinking(),
+  dflt: st.DEFAULTS.thinking,
+  key: st.prefsKey(),
+  presets: st.PRESET_NAMES,
+  presetNow: st.presetOf(st.P),
+  topK: st.DEFAULTS.top_k,
+  nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max", "on"].map((l) => st.levelFor(l)),
+  titles: Object.keys(st.thinkTitles()),
+};
+st.S.health = {model: "mistral-5-nano"};
+st.setFamily("mistral-5-nano"); st.loadPrefs();
+out.mistral = {
+  family: st.familyOf("mistral-5-nano"),
+  levels: st.LEVELS.map((l) => l.id),
+  binary: st.isBinaryThinking(),
+  dflt: st.DEFAULTS.thinking,
+  key: st.prefsKey(),
+  presetNow: st.presetOf(st.P),
+  nearest: ["none", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+};
+st.S.health = {model: "llama-3-8b"};
+// server-supplied levels: custom subset and non-thinking []
+st.setFamily("llama-3-8b", []); st.loadPrefs();
+out.nonThink = {levels: st.LEVELS, binary: st.isBinaryThinking(), pill: st.thinkPill("none"),
+                shared: sv.sharedDefaults({thinking: "none", temperature: 0.7, top_p: 0.9})};
+st.setFamily("custom-model", ["none", "low", "high", "ultra"]); st.loadPrefs();
+out.custom = {levels: st.LEVELS.map((l) => [l.id, l.name]), dflt: st.DEFAULTS.thinking,
+              titles: st.thinkTitles(), pill: st.thinkPill("ultra")};
+// loadHealth applies /health thinking_levels and refreshes the Recommended preset
+globalThis.fetch = async () => ({ok: true, status: 200, json: async () => ({
+  status: "ok", model: "gemma-4-26b-a4b", model_label: "Gemma-4-26B-A4B · UD-Q4_K_XL",
+  thinking_levels: ["none", "on"],
+  defaults: {temperature: 1.0, top_p: 0.95, top_k: 64, reasoning_effort: "high"},
+})});
+await sv.loadHealth();
+out.health = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, p: st.P.thinking,
+              presetNow: st.presetOf(st.P), recTopK: st.PRESETS.recommended.top_k};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["gemma"]["family"], "gemma4")
+        self.assertEqual(got["gemma"]["levels"], ["none", "on"])
+        self.assertTrue(got["gemma"]["binary"])
+        self.assertEqual((got["gemma"]["dflt"], got["gemma"]["key"]), ("on", "sampling_qwen4"))
+        self.assertEqual(got["gemma"]["presets"], {"recommended": "Recommended", "exact": "Exact"})
+        self.assertEqual((got["gemma"]["presetNow"], got["gemma"]["topK"]), ("recommended", 64))
+        self.assertEqual(got["gemma"]["nearest"], ["none", None, "on", "on", "on", "on", "on", "on"])
+        self.assertEqual(got["gemma"]["titles"], ["none", "on"])
+        self.assertEqual(got["mistral"]["family"], "mistral5")
+        self.assertEqual(got["mistral"]["levels"], ["none", "low", "high", "max"])
+        self.assertFalse(got["mistral"]["binary"])
+        self.assertEqual((got["mistral"]["dflt"], got["mistral"]["key"], got["mistral"]["presetNow"]),
+                         ("low", "sampling_qwen4", "recommended"))
+        self.assertEqual(got["mistral"]["nearest"], ["none", "low", "high", "high", "max", "max"])
+        self.assertEqual(got["nonThink"]["levels"], [])
+        self.assertFalse(got["nonThink"]["binary"])
+        self.assertEqual(got["nonThink"]["pill"]["n"], 0)
+        self.assertNotIn("reasoning_effort", got["nonThink"]["shared"])
+        self.assertEqual(got["custom"]["levels"], [["none", "Off"], ["low", "Low"], ["high", "High"], ["ultra", "Ultra"]])
+        self.assertEqual(got["custom"]["dflt"], "low")
+        self.assertEqual(got["custom"]["titles"]["ultra"], "Reasoning effort ultra")
+        self.assertEqual((got["custom"]["pill"]["i"], got["custom"]["pill"]["n"]), (3, 4))
+        self.assertEqual(got["health"], {"levels": ["none", "on"], "dflt": "on", "p": "on",
+                                         "presetNow": "recommended", "recTopK": 64})
+
+    def test_qwen38_is_a_qwen4_model(self):
+        # Qwen3.8-Flash-Next (served as "qwen3.8-flash-next") runs on Qwen4's engine and template: its levels, default
+        # and Thinking / No thinking presets; an older Qwen's 8B is not one
+        got = self.node("""
+st.S.health = {model: "qwen3.8-flash-next"};
+st.setFamily("qwen3.8-flash-next", ["none", "low", "high", "xhigh"]); st.loadPrefs();
+console.log(JSON.stringify({family: st.familyOf(), dflt: st.DEFAULTS.thinking, presets: Object.keys(st.PRESETS),
+                            now: st.presetOf(st.P), older: ["qwen3-8b", "qwen3-30b-a3b"].map((m) => st.familyOf(m))}));""")
+        self.assertEqual(got, {"family": "qwen4", "dflt": "high", "presets": ["thinking", "instant", "exact"],
+                               "now": "thinking", "older": ["other", "other"]})
+
+    def test_saved_chat_settings_stay_with_every_model(self):
+        # what a user of 2.2.1 saved is still there after the update, on every model; at a switch the instructions, the
+        # web search and the compacting stay, the sampling and the level are the new model's own
+        got = self.node("""
+const mem = new Map();
+globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
+                           removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
+const own = {system: "Answer in Italian", web_search: true, auto_compact: false, temperature: 0.6, thinking: "low", prefs_v: 3};
+const see = () => [st.P.system, st.P.web_search, st.P.auto_compact, st.P.temperature, st.P.thinking];
+const load = (model, levels) => { st.S.health = {model}; st.setFamily(model, levels); const sw = st.newModelCheck(); st.loadPrefs(); return sw; };
+const MODELS = [["gemma-4-26b-a4b", ["none", "on"]], ["mistral-5-nano", ["none", "low", "high", "max"]],
+                ["qwen3.8-flash-next", ["none", "low", "high", "xhigh"]], ["glm-4.7-flash", ["none", "on"]]];
+const out = {updated: {}, switched: {}};
+for (const [m, lv] of MODELS) {
+  mem.clear(); mem.set("mantissa.sampling_qwen4", JSON.stringify(own)); mem.set("mantissa.model", JSON.stringify(m + "|"));
+  out.updated[m] = [load(m, lv), ...see()];
+}
+for (const [m, lv] of MODELS) {
+  mem.clear(); mem.set("mantissa.sampling_qwen4", JSON.stringify(own)); mem.set("mantissa.model", JSON.stringify("qwen4-35b-a3b|"));
+  out.switched[m] = [load(m, lv), ...see()];
+}
+console.log(JSON.stringify(out));""")
+        kept = ["Answer in Italian", True, False]
+        self.assertEqual(got["updated"], {"gemma-4-26b-a4b": [False, *kept, 0.6, "on"],
+                                          "mistral-5-nano": [False, *kept, 0.6, "low"],
+                                          "qwen3.8-flash-next": [False, *kept, 0.6, "low"],
+                                          "glm-4.7-flash": [False, *kept, 0.6, "on"]})
+        self.assertEqual(got["switched"], {"gemma-4-26b-a4b": [True, *kept, 1.0, "on"],
+                                           "mistral-5-nano": [True, *kept, 0.7, "low"],
+                                           "qwen3.8-flash-next": [True, *kept, 1.0, "high"],
+                                           "glm-4.7-flash": [True, *kept, 0.8, "on"]})
 
     def test_no_sponsor_link_and_the_mantissa_look(self):
         # Mantissa (2026-12-04): no link to the upstream project's sponsors anywhere in the page (About, the sidebar), and
@@ -1235,6 +1489,52 @@ console.log(JSON.stringify(out));""")
         self.assertIn("<title>Mantissa</title>", page)
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "OFL-manrope.txt").is_file())
+
+    def test_a_tuning_or_a_restart_is_said_as_such_everywhere(self):
+        # (2026-12-31) the sidebar's status: a restart the user asked for is not a server that is gone, and Tune for this
+        # PC says its time left instead of Not loaded; the answer being written before either comes first
+        got = self.node("""
+const {status} = await import(web + "/sidebar.js"), S = st.S;
+const say = (live, more = {}) => { Object.assign(S, {conn: "ok", restart: null, turbo: null, metrics: {live}}, more); const s = status(); return [s.tone, s.text]; };
+const out = {
+  gone: say({state: "idle"}, {conn: "down"}),
+  restart: say({state: "idle"}, {conn: "down", restart: {why: "settings"}}),
+  turbo: say({state: "idle"}, {conn: "down", turbo: {restarting: true}}),
+  finishing: say({state: "reading"}, {restart: {why: "settings"}}),
+  tuning: say({state: "unloaded", tuning: {left_s: 250, auto: false}}),
+  almost: say({state: "unloaded", tuning: {left_s: 20, auto: false}}),
+  start: say({state: "unloaded", tuning: {left_s: null, auto: true}}),
+  before: say({state: "reading", tuning: {left_s: null, auto: false}}),
+};
+// a question waits for the one the user started, not for one a question stops
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; out.waits = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: true}}}; out.auto = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; S.conn = "down"; out.lost = !!sv.tuningNow();
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"gone": ["danger", "Server not reachable"], "restart": ["info", "Restarting"],
+                               "turbo": ["info", "Restarting"], "finishing": ["info", "Reading"],
+                               "tuning": ["info", "Tuning · 4 min left"], "almost": ["info", "Tuning · under 1 min left"],
+                               "start": ["info", "Tuning"], "before": ["info", "Reading"],
+                               "waits": True, "auto": False, "lost": False})
+
+    def test_only_a_reload_the_page_asked_for_goes_back_where_it_was(self):
+        # (2026-12-31) after Save and restart or a model switch the page reopens where it was; F5 and a new start stay on
+        # the home (one use, a minute at most)
+        got = self.node("""
+const kept = {}, S = st.S; let loads = 0;
+globalThis.sessionStorage = {getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; }, removeItem: (k) => { delete kept[k]; }};
+globalThis.location.reload = () => { loads++; };
+const out = {none: st.takePlace()};
+Object.assign(S, {view: "models", settings: null, current: {id: "c1", messages: [{}]}});
+st.reloadHere(); const p = st.takePlace(); out.back = [p.view, p.chat, p.settings]; out.again = st.takePlace();
+S.current = {id: "c2", messages: [{}], incognito: true}; st.reloadHere(); out.incognito = st.takePlace().chat;
+st.reloadHere(); const k = Object.keys(kept)[0]; kept[k] = JSON.stringify({...JSON.parse(kept[k]), at: Date.now() - 61000});
+out.late = st.takePlace(); out.loads = loads;
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"none": None, "back": ["models", "c1", None], "again": None, "incognito": None, "late": None,
+                               "loads": 3})
 
     def test_help_says_what_looks_wrong_and_only_the_fixes_that_apply(self):
         # Settings' Help (2026-12-11): the checks say only what the numbers show - a full RAM, the page file, a hot GPU,
@@ -1339,6 +1639,21 @@ console.log(JSON.stringify({light: light[light.length - 1].content, full: full[f
         self.assertEqual(got["light"][1], {"type": "video_url", "video_url": {"url": "data:mantissa-sha256,0123456789abcdef0123456789abcdef"}})
         self.assertEqual(got["light"][2], {"type": "image_url", "image_url": {"url": "data:,"}})
         self.assertEqual(got["full"][1]["video_url"]["url"], "data:video/mp4;base64,AAAA")
+
+    def test_a_message_read_at_a_step_goes_back_where_the_model_read_it(self):
+        # after the result and its note, before the reminder of the language: test_mail.py has the server's own order
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const tool = {id: "t1", name: "web_search", arguments: {query: "x"}, round: 1, at: 0, rat: 0, state: "done", result: "results"};
+const m = {role: "assistant", text: "", reasoning: "", tools: [tool]};
+ch.onTool(m, {event: "note", id: "t1", note: "(a note)"});
+const out = ch.apiMessages({system: "", messages: []}, [{role: "user", text: "q"}, m,
+  {role: "user", text: "in euro", mail: "b1"}, {role: "assistant", text: "Done.", reasoning: ""}]);
+console.log(JSON.stringify({roles: out.map((x) => x.role), read: out[3].content, block: ch.mailBlock(["in euro"])}));""")
+        from serve.server import LANGUAGE_AGAIN, mail_block
+        self.assertEqual(got["roles"], ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(got["block"], mail_block(["in euro"]))
+        self.assertEqual(got["read"], f"results\n\n(a note)\n\n{got['block']}{LANGUAGE_AGAIN}")
 
 
 if __name__ == "__main__":
