@@ -41,17 +41,28 @@ inline int spare_slot(const std::vector<int>& pos, const std::vector<char>& keep
     return best;
 }
 
+// The last one before the end of the turn's prompt, at `turn`: it stays too, as a long text with another question under it
+// parts just before that end, and spare_slot alone finds it cheap, so close to it.  (Closer than `close_by`, it would
+// save next to nothing: the one before it.)  0: none, or too few of them to hold one back
+inline int before_end(const std::vector<int>& pos, int turn, int close_by = 128) {
+    int last = 0;
+    if (pos.size() < 2 + (size_t) kAnswerCheckpoints) return 0;
+    for (int q : pos) if (q <= turn - close_by) last = std::max(last, q);
+    return last;
+}
+
 // The one that the next checkpoint of an answer, at position p, takes the place of.  start: where the answer started, the
 // end of its prompt.  turn: the end of the prompt the server sent, where start is a prompt the engine only went on from
 // (the loop guard's "keep going": the prompt, what was written, a note).  The next message goes back to turn (Mistral's
-// history drops the thinking), so neither is ever the one; the answer's own take turns, and until there are enough of
-// them another goes (spare_slot).  -1: none
+// history drops the thinking), so neither is ever the one, nor the last before turn (before_end); the answer's own take
+// turns, and until there are enough of them another goes (spare_slot).  -1: none
 inline int answer_slot(const std::vector<int>& pos, int start, int turn, int p) {
     int own = 0, oldest_own = -1;
+    const int last = before_end(pos, turn);
     std::vector<char> keep(pos.size());
     for (int i = 0; i < (int) pos.size(); ++i) {
         const int at = pos[(size_t) i];
-        keep[(size_t) i] = at > 0 && (at >= start || at == turn);
+        keep[(size_t) i] = at > 0 && (at >= start || at == turn || at == last);
         if (at <= start) continue;
         ++own;
         if (oldest_own < 0 || at < pos[(size_t) oldest_own]) oldest_own = i;

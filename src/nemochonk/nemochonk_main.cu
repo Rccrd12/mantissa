@@ -4898,8 +4898,9 @@ struct Engine : RowBufs {
     // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
     // caches need nothing: they are written over from there.  NEMO_CKPT of them (8; 0 turns off these and the prefix
     // ones): a prompt's as it is read and at its end, and an answer's every ckpt_every tokens, its last two
-    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it; the others thin out going
-    // back, so a prompt that parts far back still finds one).
+    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it, and the last before it, for
+    // another question under the same text; the others thin out going back, so a prompt that parts far back still finds
+    // one).
     // Beside them, prefix checkpoints: the state where a request parted from the one before it after a long shared
     // start (a new chat after another: the same system prompt and tools, then another question), or where its last
     // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
@@ -4985,8 +4986,8 @@ struct Engine : RowBufs {
             keep.push_back(m != taken.end());
             if (prefix && at.back() <= chat_start) first = std::max(first, at.back());
         }
-        const int stays = prefix ? first : turn_end;
-        for (size_t i = 0; i < at.size(); ++i) keep[i] = keep[i] || (at[i] > 0 && at[i] == stays);
+        const int stays = prefix ? first : turn_end, last = prefix ? 0 : strata::moe::before_end(at, turn_end);
+        for (size_t i = 0; i < at.size(); ++i) keep[i] = keep[i] || (at[i] > 0 && (at[i] == stays || at[i] == last));
         const int i = strata::moe::spare_slot(at, keep, p, ckpt_every);
         return i < 0 ? nullptr : of[(size_t) i];
     }
