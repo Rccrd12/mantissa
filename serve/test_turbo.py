@@ -158,8 +158,14 @@ class TurboPageSide(unittest.TestCase):
 
     def test_fastest_thinking(self):
         r = self.run_js('console.log(JSON.stringify([T.fastestThinking(["none","low","high","max"]),'
-                        'T.fastestThinking(["none","auto","low"]),T.fastestThinking(["low","medium","xhigh"])]))')
-        self.assertEqual(r, ["none", "none", "low"])
+                        'T.fastestThinking(["none","on"]),T.fastestThinking(["low","medium","xhigh"]),'
+                        'T.fastestThinking([])]))')
+        self.assertEqual(r, ["none", "none", "low", None])
+
+    def test_non_thinking_model_leaves_thinking_unset(self):
+        r = self.run_js('console.log(JSON.stringify(T.turboEnter({temperature: 0.8}, [])))')
+        self.assertEqual(r["next"]["temperature"], 0)
+        self.assertNotIn("thinking", r["next"])
 
     def test_enter_and_leave_restore_exactly(self):
         r = self.run_js('''const own = {temperature: 0.9, top_k: 40, thinking: "max", prefs_v: 3, system: "be brief"};

@@ -3,7 +3,8 @@
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, isBinaryThinking, openDialog, presetOf,
+        savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {loadCtxInfo, mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, markPlace, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
@@ -507,7 +508,7 @@ class Answer extends Component {
     const tok = streaming ? thinkTokens(m) : null, phases = phasesOf(m), now = phases[phases.length - 1];
     // (a later stretch's clock and tokens count from where it began)
     const o = (ph) => ({
-      streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
+      streaming, show: P.show, level: lv && lv.id !== "none" && lv.id !== "on" ? lv : null,
       live: tok && {tokens: tok.n - (ph.p._n0 || 0), rate: tok.rate,
                     secs: (ph.p._t0 || m._th0) ? (performance.now() - (ph.p._t0 || m._th0)) / 1000 : null},
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
@@ -743,9 +744,11 @@ function textWidth(t, el) {
 // does.  A tap, a click or a drag along the levels sets another (one slider: the arrow keys, Home and End too); Escape
 // or a click outside closes it.  It opens above the box, below it when the chat has no room above (a new chat's box, high on a short
 // screen); on a phone it spans the box.
-const LEVEL_LINE = {none: "No thinking first: the fastest.", low: "Enough for simple questions, and quick.",
-                    medium: "A balance between speed and care.", high: "Careful, at a fair speed.",
-                    xhigh: "The most thorough, and the slowest."};
+const LEVEL_LINE = {none: "No thinking first: the fastest.", on: "Slower, and more careful.",
+                    minimal: "A quick check, almost as fast as off.",
+                    low: "Enough for simple questions, and quick.", medium: "A balance between speed and care.",
+                    high: "Careful, at a fair speed.", xhigh: "The most thorough, and the slowest.",
+                    max: "The most thorough, and the slowest."};
 function ThinkPanel({open, close, anchor, box}) {
   const ref = useRef(null), track = useRef(null), dragging = useRef(false);
   const [place, setPlace] = useState(null);
@@ -758,7 +761,7 @@ function ThinkPanel({open, close, anchor, box}) {
     setPlace({below: above < h + 16 && below > above, right: Math.max(0, Math.round(b.right - a.right))});
   }, [open]);
   useEffect(() => { if (place && track.current) track.current.focus({preventScroll: true}); }, [!!place]);
-  if (!open) return null;
+  if (!open || LEVELS.length < 2) return null;
   const level = thinkingOf(), pill = thinkPill(level), n = pill.n, li = pill.i, lv = LEVELS[li];
   const titles = thinkTitles();
   const set = (i) => { const l = LEVELS[Math.min(n - 1, Math.max(0, i))]; if (l.id !== thinkingOf()) setThinking(l.id); };
@@ -988,7 +991,8 @@ function Composer({strip}) {
     if (files.length) { e.preventDefault(); addFiles(files); return; }
     if (!asText && pasteLong(got.getData("text/plain"))) e.preventDefault();
   };
-  const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
+  const hasThink = LEVELS.length >= 2, level = thinkingOf();
+  const lv = hasThink ? (LEVELS.find((l) => l.id === level) || LEVELS[0]) : null;
   return html`<div class="composer-wrap">
     ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
         title="Enters at the next step, or as soon as this answer ends">
@@ -1017,16 +1021,16 @@ function Composer({strip}) {
             onClick=${() => setModes(!modes)}>${MODE_INFO[modeOf()].name}</button>
           <${ModeMenu} open=${modes} close=${() => setModes(false)} anchor=${modeBtn}/>
         </span>
-        <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
-          aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
-          <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>
+        ${hasThink ? html`<button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
+          aria-label=${`Thinking: ${lv.name}. Change it`} title=${isBinaryThinking() ? "Think before answering" : "How long the model thinks"} onClick=${() => setThink(!think)}>
+          <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>` : null}
         ${canQueue ? html`<button key="queue" type="submit" class="send" aria-label="Send at the next step" title="Send at the next step (Enter)"><${Icon} name="arrow-up"/></button>`
           : canAfter ? html`<button key="after" type="submit" class="send" aria-label="Send once compacted" title="Send once compacted (Enter)"><${Icon} name="arrow-up"/></button>`
           : mine ? html`<button key="stop" type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
                : html`<button key="send" type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
       </div>
-      <${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>
+      ${hasThink ? html`<${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>` : null}
     </form>
     ${strip && !isPhone() ? null : html`<p class="composer-note">${note()}</p>`}
   </div>`;

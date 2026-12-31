@@ -11,8 +11,9 @@
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, presetOf, presetPatch,
-        chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, isBinaryThinking,
+        presetOf, presetPatch, chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice,
+        thinkTitles, toast} from "./state.js";
 import {confirmPort, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
@@ -315,21 +316,43 @@ const PRESET_CARD = {
   recommended: {sub: "1.0 · top-p 1.0",
                 title: "The model's default settings"},
   exact: {sub: "temp 0 · same answer", title: "The same question always gets the same answer"}};
-const presetCards = () => Object.keys(PRESETS).map((id) => ({id, label: PRESET_NAMES[id], ...PRESET_CARD[id]}));
-// the thinking level as bars that rise with it (the longer it thinks, the taller), lit up to the level picked
+function presetSub(id) {
+  const p = PRESETS[id];
+  if (id === "recommended" && p) {
+    const num = (v) => (Number.isInteger(+v) ? (+v).toFixed(1) : String(v));
+    const parts = [num(p.temperature)];
+    if (p.top_p != null) parts.push(`top-p ${num(p.top_p)}`);
+    if (+p.top_k > 0) parts.push(`top-k ${p.top_k}`);
+    if (+p.min_p > 0) parts.push(`min-p ${p.min_p}`);
+    return parts.join(" · ");
+  }
+  return PRESET_CARD[id]?.sub || "";
+}
+const presetCards = () => Object.keys(PRESETS).map((id) => ({id, label: PRESET_NAMES[id], ...PRESET_CARD[id], sub: presetSub(id)}));
+// the thinking level: a switch for on/off models (Gemma 4), bars that rise with effort for multi-level ones, hidden when
+// the model does not think
 function Thinking({set, reset}) {
+  if (LEVELS.length < 2) return null;
   const titles = thinkTitles(), i = LEVELS.findIndex((l) => l.id === P.thinking), cur = LEVELS[i] || LEVELS[0];
   const own = LEVELS.find((l) => l.id === DEFAULTS.thinking), ch = differs("thinking");
+  const choose = (id) => {
+    set({thinking: id});
+    if (S.current && !S.current.messages.length) S.current.thinking = id;   // (the new chat on screen starts there too)
+  };
+  if (isBinaryThinking()) {
+    return html`<div class="set-row">
+      <span class="set-row__text"><span class="set-row__label">${ch ? html`<${Dot}/>` : null}Thinking</span>
+        <span class="set-row__sub">${ch && own ? `The model's default: ${own.name}. ` : ""}Whether new chats think before answering. Change it per chat in the message box.</span></span>
+      <span class="set-row__ctl"><${Undo} on=${ch} label="Thinking" onClick=${() => reset(["thinking"])}/>
+        <${Switch} label="Thinking" on=${cur.id === "on"} onChange=${(v) => choose(v ? "on" : "none")}/></span></div>`;
+  }
   return html`<div class="set-think">
     <div class="set-think__head"><span class="set-row__text"><span class="set-row__label">${ch ? html`<${Dot}/>` : null}Thinking</span>
       <span class="set-row__sub">${ch && own ? `The model's default: ${own.name}. ` : ""}The level new chats start at. Change it per chat in the message box.</span></span>
       <span class="set-think__now"><${Gauge} level=${cur.id}/><b>${cur.name}</b><span>${cur.desc}</span>
         <${Undo} on=${ch} label="Thinking" onClick=${() => reset(["thinking"])}/></span></div>
     <${Choices} cls="set-meter" label="Thinking" value=${P.thinking} options=${LEVELS.map((l) => ({id: l.id, label: l.name, title: titles[l.id]}))}
-      onChange=${(id) => {
-        set({thinking: id});
-        if (S.current && !S.current.messages.length) S.current.thinking = id;   // (the new chat on screen starts there too)
-      }}
+      onChange=${choose}
       item=${(o, j) => html`<i class=${`set-meter__bar${j <= i ? " is-lit" : ""}`} style=${`--i:${j}`}></i><span>${o.label}</span>`}/></div>`;
 }
 // a slider: the track filled to its value, a tick under the model's default, the value in a box; changed from the

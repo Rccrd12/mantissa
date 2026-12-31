@@ -38,7 +38,7 @@ function enterPrefs() {
   store.set(snapKey(), snapshot);
   store.set(prefsKey(), next);
   loadPrefs();
-  if (S.current) S.current.thinking = P.thinking;
+  if (S.current && THINKING.length) S.current.thinking = P.thinking;
 }
 function leavePrefs() {
   const snap = store.get(snapKey(), null);
@@ -47,7 +47,7 @@ function leavePrefs() {
   store.set(prefsKey(), back.stored);
   try { localStorage.removeItem("mantissa." + snapKey()); } catch (e) { /* ignore */ }
   loadPrefs();
-  if (S.current) S.current.thinking = back.chatThinking !== undefined ? back.chatThinking : P.thinking;
+  if (S.current && THINKING.length) S.current.thinking = back.chatThinking !== undefined ? back.chatThinking : P.thinking;
 }
 
 // follow the restart the engine's part asks for, then load the page again with the model that runs

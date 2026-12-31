@@ -180,18 +180,33 @@ export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k:
                          mcp: true, system: "", sys_default: false, block_cjk: false, auto_compact: true, web_search: false, zim: true,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
-// Qwen4-35B-A3B (Qwen4's template): Off and its own three, low / high (its default) / xhigh - the server writes them so
-// Inkling 2 (its template's effort, 0 to 1): Off, Low 0.2, Medium 0.7, High 0.9 (its default), XHigh 0.99
-const THINK_LEVELS = {qwen4: ["none", "low", "high", "xhigh"], inkling: ["none", "low", "medium", "high", "xhigh"]};
-const THINK_DEFAULT = {qwen4: "high", inkling: "high"};
-// Each model's sampling as its developer publishes it (checked 2026-12-06):
-// - Qwen4-35B-A3B: Qwen/Qwen4-35B-A3B's card ("Best Practices") and generation_config.json - thinking on: temperature
-//   1.0, top_p 0.95, top_k 20, min_p 0, no presence or repetition penalty; thinking off: temperature 0.7, top_p 0.8,
-//   top_k 20, min_p 0, presence_penalty 1.5.  No other set (none for code): only these two.
-// - Inkling 2 Mini: Thinking Machines' card names none (and ships no generation_config.json); Unsloth's guide to it:
-//   temperature 1.0, top_p 1.0, top_k 0 (off), min_p 0 - tools/mantissa_quants.py's MODEL_DEFAULTS, the same.
-const SAMPLING_DEFAULTS = {qwen4: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0},
-                           inkling: {temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0}};
+// Fallback thinking levels by model family when /health does not report `thinking_levels` (older servers, or llama.cpp
+// before the model loads when the GGUF has no chat_template):
+// - Qwen4-35B-A3B: Off and its own three, low / high (default) / xhigh
+// - Inkling 2: Off, Minimal 0.1, Low 0.2, Medium 0.7, High 0.9 (default), XHigh 0.99
+// - Gemma 4: on or off only (its template has no effort levels)
+// - Mistral 5 Nano: Off and its own three, low (default) / high / max
+const THINK_LEVELS = {
+  qwen4: ["none", "low", "high", "xhigh"],
+  inkling: ["none", "minimal", "low", "medium", "high", "xhigh"],
+  gemma4: ["none", "on"],
+  mistral5: ["none", "low", "high", "max"],
+  other: ["none", "on"],
+};
+const THINK_DEFAULT = {qwen4: "high", inkling: "high", gemma4: "on", mistral5: "low", other: "on"};
+// Each model's sampling as its developer publishes it (tools/mantissa_quants.py's MODEL_DEFAULTS):
+// - Qwen4-35B-A3B: thinking on: temperature 1.0, top_p 0.95, top_k 20, min_p 0; thinking off: temperature 0.7,
+//   top_p 0.8, top_k 20, min_p 0, presence_penalty 1.5.
+// - Inkling 2 Mini: temperature 1.0, top_p 1.0, top_k 0 (off), min_p 0.
+// - Gemma 4: temperature 1.0, top_p 0.95, top_k 64, min_p 0.
+// - Mistral 5 Nano: temperature 0.7, top_p 0.95, top_k 0 (off), min_p 0.
+const SAMPLING_DEFAULTS = {
+  qwen4: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0},
+  inkling: {temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0},
+  gemma4: {temperature: 1.0, top_p: 0.95, top_k: 64, min_p: 0},
+  mistral5: {temperature: 0.7, top_p: 0.95, top_k: 0, min_p: 0},
+  other: {temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05},
+};
 // The presets: those values, by the names of what they are for, and Exact (temperature 0, the same question gives the
 // same answer - no developer's, for a test or a comparison).  A preset sets every value it names; a blank penalty is
 // none sent (presence_penalty: "" takes off one set before).  Qwen's two are for thinking on and off, so they set that
@@ -201,41 +216,83 @@ const FAMILY_PRESETS = {
   qwen4: {thinking: {...SAMPLING_DEFAULTS.qwen4, presence_penalty: "", thinking: "on"},
           instant: {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5, thinking: "none"},
           exact: EXACT},
-  inkling: {recommended: {...SAMPLING_DEFAULTS.inkling, presence_penalty: ""}, exact: EXACT},
 };
 const NAMES = {thinking: "Thinking", instant: "No thinking", recommended: "Recommended", exact: "Exact"};
-const LEVEL = {none: ["Off", "Answers right away"], low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
-               high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"]};
+const LEVEL = {none: ["Off", "Answers right away"], on: ["On", "Thinks before answering"],
+               minimal: ["Minimal", "A brief think"], low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
+               high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"], max: ["Max", "Thinks hard"]};
+const levelInfo = (id) => {
+  if (id in LEVEL) return {id, name: LEVEL[id][0], desc: LEVEL[id][1]};
+  const name = String(id).replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+  return {id, name, desc: `Effort ${id}`};
+};
+const DEFAULT_TITLES = {
+  none: "No thinking: answers right away",
+  on: "Thinking on: thinks before answering",
+  minimal: "Reasoning effort minimal: a brief think",
+  low: "Reasoning effort low: a short think",
+  medium: "Reasoning effort medium: a moderate think",
+  high: "Reasoning effort high: thinks it through",
+  xhigh: "Reasoning effort xhigh: the most thorough",
+  max: "Reasoning effort max: the most thorough",
+};
 export const THINK_TITLES = {
   qwen4: {none: "No thinking: answers right away", low: "Reasoning effort low: a short think",
           high: "Reasoning effort high, the default: thinks it through",
           xhigh: "Reasoning effort xhigh: the most thorough"},
-  inkling: {none: "No thinking: answers right away", low: "Effort 0.2: a short think",
-            medium: "Effort 0.7: thinks it through", high: "Effort 0.9, the default: thinks it through carefully",
+  inkling: {none: "No thinking: answers right away", minimal: "Effort 0.1: a brief think",
+            low: "Effort 0.2: a short think", medium: "Effort 0.7: thinks it through",
+            high: "Effort 0.9, the default: thinks it through carefully",
             xhigh: "Effort 0.99: the most thorough, and the longest"},
+  gemma4: {none: "No thinking: answers right away", on: "Thinking on: thinks before answering"},
+  mistral5: {none: "No thinking: answers right away", low: "Reasoning effort low, the default: a short think",
+             high: "Reasoning effort high: thinks it through", max: "Reasoning effort max: the most thorough"},
 };
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles
-export const familyOf = (model = S.health.model) => (/inkling/i.test(model || "") ? "inkling" : "qwen4");
-export let THINKING = THINK_LEVELS.qwen4;
+export const familyOf = (model = S.health.model) => {
+  const m = model || "";
+  if (/inkling/i.test(m)) return "inkling";
+  if (/gemma[-_ ]?4/i.test(m)) return "gemma4";
+  if (/mistral[-_ ]?5|nemochonk/i.test(m)) return "mistral5";
+  if (/qwen[-_ ]?(4|3\.8)/i.test(m)) return "qwen4";   // (Qwen3.8-Flash-Next too: Qwen4's engine, template and presets)
+  return "other";
+};
+export let THINKING = THINK_LEVELS.other;
 export let LEVELS = [];
-export let PRESETS = FAMILY_PRESETS.qwen4;        // the running model's presets (live bindings), and their names
+export let PRESETS = {};                          // the running model's presets (live bindings), and their names
 export let PRESET_NAMES = {};
-export function setFamily(model) {
+export function setFamily(model, levels = null) {
   const f = familyOf(model);
-  THINKING = THINK_LEVELS[f];
-  LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: LEVEL[id][1]}));
-  DEFAULTS.thinking = THINK_DEFAULT[f];
+  const given = Array.isArray(levels) ? levels.filter((id) => typeof id === "string" && id) : null;
+  THINKING = given !== null ? given : THINK_LEVELS[f];
+  LEVELS = THINKING.map(levelInfo);
+  DEFAULTS.thinking = THINKING.includes(THINK_DEFAULT[f]) ? THINK_DEFAULT[f]
+    : (THINKING.find((id) => id !== "none") || THINKING[0] || "none");
   Object.assign(DEFAULTS, SAMPLING_DEFAULTS[f]);  // (the server's run config, read after this, wins: loadHealth)
-  PRESETS = FAMILY_PRESETS[f];
+  PRESETS = f === "qwen4" ? FAMILY_PRESETS.qwen4
+    : {recommended: {...SAMPLING_DEFAULTS[f], presence_penalty: ""}, exact: EXACT};
   PRESET_NAMES = Object.fromEntries(Object.keys(PRESETS).map((k) => [k, NAMES[k]]));
   return f;
 }
+// keep the Recommended preset aligned with the server's /health defaults (for Gemma 4, Mistral 5, Inkling, llama.cpp...)
+export function syncRecommendedPreset() {
+  if (PRESETS.recommended) {
+    PRESETS.recommended = {temperature: DEFAULTS.temperature, top_p: DEFAULTS.top_p,
+                           top_k: DEFAULTS.top_k, min_p: DEFAULTS.min_p, presence_penalty: ""};
+  }
+}
 setFamily("");
-export const thinkTitles = () => THINK_TITLES[familyOf()];
+export const isBinaryThinking = () => LEVELS.length === 2 && LEVELS[0].id === "none" && LEVELS[1].id === "on";
+export const thinkTitles = () => {
+  const fam = THINK_TITLES[familyOf()] || {};
+  return Object.fromEntries(THINKING.map((id) => [id, fam[id] || DEFAULT_TITLES[id] || `Reasoning effort ${id}`]));
+};
 // the thinking bar's pill (chat-view.js' ThinkingBar): over the chosen level's segment only, whatever the model's levels
 // - `i` its place (the first when the level is not the model's), `at` / `width` in percent of the track
 export function thinkPill(level) {
-  const n = LEVELS.length, i = Math.max(0, LEVELS.findIndex((l) => l.id === level));
+  const n = LEVELS.length;
+  if (!n) return {i: 0, n: 0, at: 0, width: 0};
+  const i = Math.max(0, LEVELS.findIndex((l) => l.id === level));
   return {i, n, at: (i * 100) / n, width: 100 / n};
 }
 const same = (p, k, v) => (k === "thinking" ? (v === "on" ? p.thinking !== "none" : p.thinking === v)
@@ -256,15 +313,18 @@ export function presetPatch(id) {
 
 // a level this model does not offer (a chat started on another model, or an older page's Max): the nearest it has -
 // not the default whatever it was
-const NEAREST = {xhigh: ["max", "high"], medium: ["high", "low"], max: ["xhigh", "high"], high: ["medium", "max"],
-                 low: ["low"], none: ["none"]};
+const NEAREST = {xhigh: ["max", "high", "on"], medium: ["high", "low", "on"], max: ["xhigh", "high", "on"],
+                 high: ["medium", "max", "on"], low: ["minimal", "low", "on"], minimal: ["low", "none", "on"],
+                 on: ["high", "medium", "low", "max"], none: ["none"]};
 export function levelFor(level) {
   if (THINKING.includes(level)) return level;
   return (NEAREST[level] || []).find((l) => THINKING.includes(l)) || null;
 }
 
-// each model keeps its own (Inkling: "sampling", where every model's were kept before v1.2)
-export const prefsKey = () => ({qwen4: "sampling_qwen4"}[familyOf()] || "sampling");
+// one set for every model but Inkling, which has its own ("sampling", where every model's were kept before v1.2): the
+// instructions, the web search and the tools a user set stay when the model changes.  What is a model's own - its
+// sampling and thinking level - goes back to its defaults at a switch (newModelCheck).
+export const prefsKey = () => (familyOf() === "inkling" ? "sampling" : "sampling_qwen4");
 export let P = null;                     // the running model's chat settings: its defaults, then its user's own choices
 // stored: only what the user chose (a preset, a slider, a level) - the model's own defaults fill the rest, so they apply
 // until its user picks something.  Before (prefs_v 3) a change saved every value as it was then, the defaults too:
@@ -278,7 +338,8 @@ export function loadPrefs(key = prefsKey()) {
     store.set(key, own);
   }
   const p = {...DEFAULTS, ...own};
-  if (!THINKING.includes(p.thinking)) p.thinking = levelFor(p.thinking) || DEFAULTS.thinking;
+  if (!THINKING.length) p.thinking = "none";
+  else if (!THINKING.includes(p.thinking)) p.thinking = levelFor(p.thinking) || DEFAULTS.thinking;
   P = p;
   return p;
 }

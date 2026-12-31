@@ -1,7 +1,8 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
 import {api, ctxfmt, esc, fmt, headers, signInAgain} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, levelFor, loadPrefs, modelId, newModelCheck,
+        setFamily, syncRecommendedPreset, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
 let onHealth = () => {};
@@ -15,12 +16,14 @@ export async function loadHealth() {
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
-    setFamily(h.model);                            // (its thinking levels: Inkling's are not Qwen's)
-    if (THINKING.includes(d.reasoning_effort)) DEFAULTS.thinking = d.reasoning_effort;   // (the run config's level)
+    setFamily(h.model, h.thinking_levels);         // (its thinking levels: from the server's template, else its family)
+    const eff = levelFor(d.reasoning_effort);
+    if (eff) DEFAULTS.thinking = eff;              // (the run config's level, mapped to this model's own)
     if (d.temperature !== undefined) DEFAULTS.temperature = d.temperature;
     if (d.top_p !== undefined) DEFAULTS.top_p = d.top_p;
     if (d.temperature !== undefined || d.top_k !== undefined) DEFAULTS.top_k = d.top_k !== undefined ? d.top_k : 0;
     if (d.temperature !== undefined || d.min_p !== undefined) DEFAULTS.min_p = d.min_p !== undefined ? d.min_p : 0;
+    syncRecommendedPreset();
     const was = P.thinking;                        // (the level the empty chat on screen took from the defaults)
     const switched = newModelCheck();              // another model than last time: its own standard parameters
     loadPrefs();                                   // each model keeps its own (Inkling's are not Qwen's)
@@ -398,7 +401,8 @@ export async function loadShared() {
   } catch (e) { /* an older server: the switch just stays off */ }
 }
 export function sharedDefaults(s) {
-  const d = {reasoning_effort: s.thinking, temperature: +s.temperature};
+  const d = {temperature: +s.temperature};
+  if (THINKING.length) d.reasoning_effort = s.thinking;
   // (top-k and min-p even when off: 0 - an app's request then gets no cut, not the run config's)
   if (+s.temperature > 0) Object.assign(d, {top_p: +s.top_p, top_k: Math.max(0, +s.top_k || 0), min_p: Math.max(0, +s.min_p || 0)});
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
