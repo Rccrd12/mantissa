@@ -1723,7 +1723,7 @@ struct Engine {
     int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)
-    double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
+    double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load, then from a prompt's copies; 0: not measured)
     long lane_prompt_jobs = 0;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
@@ -3115,6 +3115,8 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&ev_lane, cudaEventDisableTiming));
             CK(cudaEventCreate(&ev_rest0));
             CK(cudaEventCreate(&ev_rest1));
+            CK(cudaEventCreate(&ev_link0));
+            CK(cudaEventCreate(&ev_link1));
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = strata::platform::within_cpu_limit(g4cpu::lane_threads());
@@ -3203,6 +3205,7 @@ struct Engine {
         }
         if (pl) std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
         else std::fprintf(stderr, "gemma4: host to GPU not measured, no experts in pinned memory\n");
+        if (const char* v = std::getenv("MANTISSA_G4_LINK_GBS"); v && pl && std::atof(v) > 0) pcie_gbs = std::atof(v);
         // the experts the last runs used most, after the zeros: before them (as up to 60f52cee) the cache's map said
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
@@ -3947,6 +3950,10 @@ struct Engine {
         cs_after = after;
         uint8_t* dst = slot_ptr(slot);
         slot_pads(slot, l, cs);   // (bytes that none of the batch's copies write)
+        if (link_run == kLinkOpen) {
+            CK(cudaEventRecord(ev_link0, cs));
+            link_run = kLinkRuns;
+        }
         const auto part = [&](uint8_t* to, const uint8_t* from, size_t n) { bt_dst.push_back(to); bt_src.push_back(from); bt_bytes.push_back(n); };
         part(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes);
         part(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
@@ -3957,6 +3964,50 @@ struct Engine {
         if ((int) bt_slots.size() >= (l.pinned ? batch > 0 ? batch : copy_batch : 1)) batch_go();
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         ++admitted;
+    }
+    // The link's speed again, from a prompt's own copies: load's 0.3 s may find a laptop's link still at rest (6 GB/s of 25,
+    // once), and every prompt of that run then left the CPU what the link brings sooner: GLM-4.7-Flash read 400 to 1,600
+    // tokens in 1.4 to 1.6 times the time.  A run of admissions between two timed events of the copy stream, a run at a time.
+    // Gaps only make a run look slower: a faster one counts at once, slower ones when a whole pass had none near the speed.
+    // MANTISSA_G4_LINK_LEARN=0: load's speed for good; 2: what each pass measured, printed
+    const int link_learn = [] { const char* v = std::getenv("MANTISSA_G4_LINK_LEARN"); return v ? std::atoi(v) : 1; }();
+    cudaEvent_t ev_link0 = nullptr, ev_link1 = nullptr;
+    enum { kLinkIdle, kLinkOpen, kLinkRuns, kLinkClosed } link_run = kLinkIdle;   // (open: the next admission starts it)
+    double link_bytes = 0, link_best = 0;   // (the run's; the fastest of this pass)
+    int link_seen = 0;
+    void link_read() {
+        float ms = 0;
+        if (link_run != kLinkClosed || cudaEventElapsedTime(&ms, ev_link0, ev_link1) != cudaSuccess) return;
+        link_run = kLinkIdle;
+        if (ms <= 0) return;
+        const double gbs = link_bytes / ms * 1e-6;
+        link_best = std::max(link_best, gbs);
+        ++link_seen;
+        if (gbs > pcie_gbs) link_is(gbs);
+    }
+    void link_is(double gbs) {
+        if (std::abs(gbs - pcie_gbs) > 0.1 * pcie_gbs) std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s, not %.1f\n", gbs, pcie_gbs);
+        pcie_gbs = gbs;
+    }
+    void link_pass() {   // a prompt's pass begins
+        link_read();
+        if (link_learn > 1 && link_seen > 0)
+            std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s at most in %d runs of the last prompt's copies\n", link_best, link_seen);
+        if (link_seen >= 8 && link_best < 0.7 * pcie_gbs) link_is(link_best);
+        link_best = link_seen = 0;
+    }
+    void link_open(const Layer& l) {
+        link_read();
+        if (!link_learn || link_run != kLinkIdle || pcie_gbs <= 0 || !l.pinned) return;
+        link_run = kLinkOpen;
+        link_bytes = copy_bytes;
+    }
+    void link_close() {
+        if (link_run != kLinkOpen && link_run != kLinkRuns) return;
+        link_bytes = copy_bytes - link_bytes;
+        const bool enough = link_run == kLinkRuns && link_bytes >= 8e6;
+        if (enough) CK(cudaEventRecord(ev_link1, cs));
+        link_run = enough ? kLinkClosed : kLinkIdle;
     }
     // the copies queued so far off to the GPU now, with what they wait for on the compute stream (Windows' driver
     // otherwise keeps them for a later batch, and the layer that needs them finds them not even started)
@@ -4819,6 +4870,7 @@ struct Engine {
         int ahead_n = 0;
         double leave = -1, rest_s = 0;
         bool rest_on = false;
+        if (T > cpu_max_t) link_pass();
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -5230,10 +5282,13 @@ struct Engine {
                     if (shared_out && L[li + 1].cpu_ok && !score.empty() && leave > 0)   // (the least used to the CPU)
                         next.resize(next.size() - std::min(next.size(), (size_t) std::lround(leave)));
                     ahead_n = (int) next.size();
+                    if (T > cpu_max_t) link_open(L[li + 1]);
                     for (int e : next) {
                         admit(li + 1, e, ev_next);
                         --admitted;
                     }
+                    batch_go();
+                    link_close();
                     if (!next.empty()) copies_go();
                 };
                 if (overlap && n_slots > 0) {
@@ -5250,6 +5305,7 @@ struct Engine {
                                 return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2];
                             });
                         admit_after(ev_now);
+                        if (T > cpu_max_t) link_open(l);
                         for (int e : miss) {
                             admit(li, e, ev_now);
                             --admitted;                   // (a miss, not the lane's admission)
@@ -5257,6 +5313,7 @@ struct Engine {
                             --hits;                       // (expert_ptrs counts it as a hit below)
                         }
                         batch_go();
+                        link_close();
                         if (T > cpu_max_t) copies_go();
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
