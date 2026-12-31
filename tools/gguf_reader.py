@@ -190,6 +190,13 @@ class GGUFFile:
         return struct.unpack(f"<{fmt}", fh.read(size))[0]
 
     # ------------------------------------------------------------------ helpers
+    def whole_size(self) -> int:
+        """The bytes a whole copy of this file has at least, by its own tensor directory: a download cut short is
+        shorter."""
+        if not self.tensors:
+            return self.header_end
+        return self.data_start + max(t.offset + (t.expected_bytes() or 0) for t in self.tensors)
+
     def by_type(self) -> dict[str, int]:
         out: dict[str, int] = {}
         for t in self.tensors:

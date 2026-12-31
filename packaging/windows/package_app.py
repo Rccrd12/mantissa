@@ -21,6 +21,11 @@ mantissa.py runs from it unchanged - except that nothing is compiled there (mant
 The models are not in it: the first start finds them on the PC or downloads them after asking, into
 Mantissa-data\\models beside the folder.
 
+--server-zip also makes dist/Mantissa-Server-Windows.zip (and its .sha256): the same folder, named Mantissa-Server, for a
+terminal or another program's launcher - without the app's window (Mantissa.exe, mantissa_app.py, mantissa.ico), with
+START-MANTISSA-SERVER.bat as its START-MANTISSA.bat (mantissa.py with the options given), a README of its own and
+"package": "server" in MANTISSA-BUILD.json (mantissa.server_zip, serve/update.py).
+
 The packages are wheels for win_amd64 and the embeddable Python's version, fetched with --platform, so the folder can
 be put together on any OS.  --python-dir skips the Python's download (tests).
 """
@@ -45,6 +50,9 @@ import setup as S  # noqa: E402  (PY_PACKAGES: what the setup installs into .ven
 
 NAME = "Mantissa"
 ZIP = "Mantissa-Windows-portable.zip"
+SERVER_NAME = "Mantissa-Server"
+SERVER_ZIP = "Mantissa-Server-Windows.zip"
+APP_ONLY = ("Mantissa.exe", "mantissa_app.py", "mantissa.ico")     # (the window and what starts it: not in SERVER_ZIP)
 DRIVER_MIN = 580                     # CUDA 13's driver
 # the setup's packages without the build tools (nothing is compiled here); Textual comes from third_party/wheels
 PACKAGES = [p for p in S.PY_PACKAGES if p not in ("cmake", "ninja")]
@@ -78,6 +86,50 @@ The models go into Mantissa-data\\models beside this folder (uninstalling asks b
 Help and source: https://github.com/Rccrd12/mantissa (release {version}, commit {commit}).
 """
 
+SERVER_README = """Mantissa for Windows, from a terminal
+=====================================
+
+The engines and the server of Mantissa for Windows, already compiled, without the app's window: for Open WebUI and other
+clients, scripts, or a launcher of your own. Mantissa-Setup.exe installs the app instead.
+
+What you need: an NVIDIA GPU of the RTX 20, 30, 40 or 50 series with 6 GB of VRAM or more (8 GB
+recommended), the NVIDIA driver
+{driver} or newer, 16 GB of RAM or more (32 GB recommended), and about 40 GB free on an SSD for the model. No CUDA
+toolkit, Visual Studio or Python to install: they are in this folder.
+
+1. Extract the whole zip into a folder that stays there, on an SSD: the setup writes its full path in the settings.
+2. In a terminal opened in this folder:
+
+     START-MANTISSA.bat                 the first time it sets up: it checks the PC, finds the model on it or
+                                        downloads it after asking, builds its index and starts. Later it just starts.
+
+   (PowerShell: .\\START-MANTISSA.bat)
+3. When it says it is ready, other programs reach it at
+     http://127.0.0.1:8080/v1           OpenAI (any API key, any model name)
+     http://127.0.0.1:8080/v1/messages  Anthropic
+   A browser finds the chat, the monitor and the models at http://127.0.0.1:8080/
+
+Ctrl+C stops it. Useful options (START-MANTISSA.bat --help lists them all, docs\\SETUP.md explains them):
+
+  --check                                 only check this PC
+  --setup                                 set up again: another model or context length
+  --yes --download-model --no-start       set up without questions, the recommended model downloaded, and stop there
+  --config mantissa-<model>.json          start this model, when more than one is set up
+  --port 8081                             another port
+  --host 0.0.0.0 --api-key KEY            reachable from other devices, with a key
+  --plain                                 plain text instead of the dashboard in the terminal
+
+From a program of your own, run Python directly, with full paths: ending that process ends the server and the engine too
+(ending START-MANTISSA.bat's cmd.exe alone leaves them running):
+
+  python\\python.exe mantissa.py --config mantissa-<model>.json --plain --yes
+
+To update: stop Mantissa, download the new {zip} and extract it over this folder. Your models
+(Mantissa-data\\models beside this folder) and settings (mantissa-*.json) stay.
+
+Help and source: https://github.com/Rccrd12/mantissa (release {version}, commit {commit}).
+"""
+
 THIRD_PARTY = """Third-party components in this folder
 =====================================
 
@@ -89,9 +141,10 @@ third_party/llama.cpp/gguf-py: llama.cpp's GGUF reader (MIT, third_party/llama.c
 python/: the CPython {python} embeddable distribution for Windows, Python Software Foundation License
   (python/LICENSE.txt), and the packages in python/Lib/site-packages, each with its license in its *.dist-info folder.
 The models are not included: the first start downloads them from Hugging Face (Qwen4-35B-A3B: Apache 2.0).
-Mantissa.exe: Mantissa's window, built with Tauri (MIT / Apache 2.0); it shows the page with the Microsoft Edge
+{window}Mantissa: MIT (LICENSE).
+"""
+THIRD_PARTY_WINDOW = """Mantissa.exe: Mantissa's window, built with Tauri (MIT / Apache 2.0); it shows the page with the Microsoft Edge
   WebView2 Runtime that comes with Windows (not in this folder).
-Mantissa: MIT (LICENSE).
 """
 
 
@@ -112,6 +165,37 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def write_zip(folder: Path, zpath: Path, name: str, skip=(), instead=None) -> None:
+    """`folder` as zpath, its files under `name`/, and zpath's .sha256.  `skip`: paths in it left out; `instead`: the
+    bytes of files that differ from the folder's, by path."""
+    instead = instead or {}
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for p in sorted(folder.rglob("*")):
+            rel = p.relative_to(folder).as_posix()
+            if not p.is_file() or rel in skip:
+                continue
+            if rel in instead:
+                z.writestr(f"{name}/{rel}", instead[rel], zipfile.ZIP_DEFLATED, 9)
+            else:
+                z.write(p, f"{name}/{rel}")
+    h = sha256_file(zpath)
+    zpath.with_name(zpath.name + ".sha256").write_text(f"{h}  {zpath.name}\n", encoding="utf-8")
+    print(f"{zpath.name}: {zpath.stat().st_size / 2**20:.0f} MiB, sha256 {h}", flush=True)
+
+
+def server_zip(dist: Path, out: Path, version: str, commit: str, cuda: str) -> Path:
+    """SERVER_ZIP from the app's folder `dist`: the engines and the server without the window, run from a terminal."""
+    stamp = json.loads((dist / "build" / "MANTISSA-BUILD.json").read_text(encoding="utf-8"))
+    zpath = out / SERVER_ZIP
+    write_zip(dist, zpath, SERVER_NAME, skip=APP_ONLY, instead={
+        "START-MANTISSA.bat": crlf((HERE / "START-MANTISSA-SERVER.bat").read_text(encoding="utf-8")),
+        "README-WINDOWS.txt": crlf(SERVER_README.format(driver=DRIVER_MIN, version=version, commit=commit,
+                                                        zip=SERVER_ZIP)),
+        "THIRD-PARTY.txt": crlf(THIRD_PARTY.format(cuda=cuda, python=IK2.PYTHON, window="")),
+        "build/MANTISSA-BUILD.json": json.dumps({**stamp, "package": "server"}, indent=1).encode("utf-8")})
+    return zpath
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True, help="the built mantissa.exe (STRATA_PORTABLE=ON)")
@@ -130,6 +214,8 @@ def main() -> int:
     ap.add_argument("--out", default="dist")
     ap.add_argument("--python-dir", help="an embeddable Python already extracted (default: download it)")
     ap.add_argument("--no-zip", action="store_true", help="the folder only")
+    ap.add_argument("--server-zip", action="store_true", help=f"also make {SERVER_ZIP}: the engines and the server "
+                                                              "without the app's window, for a terminal")
     ap.add_argument("--app", help="the built Mantissa.exe, the app's window (packaging/windows/app)")
     ap.add_argument("--sandbox", help="the built mantissa-sandbox.exe (packaging/windows/sandbox): without it the "
                                       "models get no commands")
@@ -223,20 +309,13 @@ def main() -> int:
     (dist / "RELEASE").write_text(f"{a.version} (commit {commit})\n", encoding="utf-8")
     (dist / "README-WINDOWS.txt").write_bytes(crlf(README.format(driver=DRIVER_MIN, version=a.version, commit=commit)))
     (dist / "THIRD-PARTY.txt").write_bytes(crlf(THIRD_PARTY.format(cuda=cuda_ver or "(unknown version)",
-                                                                   python=IK2.PYTHON)))
+                                                                   python=IK2.PYTHON, window=THIRD_PARTY_WINDOW)))
     size = sum(p.stat().st_size for p in dist.rglob("*") if p.is_file())
     print(f"{dist}: {size / 2**20:.0f} MiB", flush=True)
-    if a.no_zip:
-        return 0
-
-    zpath = out / ZIP
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for p in sorted(dist.rglob("*")):
-            if p.is_file():
-                z.write(p, Path(NAME) / p.relative_to(dist))
-    h = sha256_file(zpath)
-    (out / f"{ZIP}.sha256").write_text(f"{h}  {ZIP}\n", encoding="utf-8")
-    print(f"{ZIP}: {zpath.stat().st_size / 2**20:.0f} MiB, sha256 {h}", flush=True)
+    if a.server_zip:
+        server_zip(dist, out, a.version, commit, cuda_ver or "(unknown version)")
+    if not a.no_zip:
+        write_zip(dist, out / ZIP, NAME)
     return 0
 
 

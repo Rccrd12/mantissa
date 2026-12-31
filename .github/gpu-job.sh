@@ -24,6 +24,26 @@ if [ "$PARTS" = pctune ]; then
   OUT=$OUT S=$S PY=$PY REPO_DIR=$REPO_DIR bash .github/gpu-pctune.sh
   exit $?
 fi
+# older alone: what an RTX 30 or 40 decides (.github/gpu-older-cards.sh; LIST names the models)
+if [ "$PARTS" = older ]; then
+  LIST=${LIST:-} bash .github/gpu-older-cards.sh "$OUT"
+  exit $?
+fi
+# stop: the rented machine stops itself (.github/gpu-stop.sh)
+if [ "$PARTS" = stop ]; then
+  bash .github/gpu-stop.sh 2>&1 | tee -a "$S"
+  exit "${PIPESTATUS[0]}"
+fi
+# resume alone: RESUME_REF's Mistral engine against this commit's on a long chat (.github/gpu-resume.sh)
+if [ "$PARTS" = resume ]; then
+  RESUME_REF=${TUNE_REF:-} bash .github/gpu-resume.sh "$OUT"
+  exit $?
+fi
+# worknote alone: RESUME_REF's work note with the models already there (.github/gpu-worknote.sh)
+if [ "$PARTS" = worknote ]; then
+  RESUME_REF=${TUNE_REF:-} bash .github/gpu-worknote.sh "$OUT"
+  exit $?
+fi
 
 say "## Kernels"
 say ""

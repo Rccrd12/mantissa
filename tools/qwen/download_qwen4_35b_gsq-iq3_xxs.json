@@ -21,6 +21,12 @@
    "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
   ]
  },
+ "also_sha256": {
+  "_": "ISTA-DASLab published shard 1 again on 2026-12-07 with Qwen's updated MTP layer: the same size, only blk.40 differs (mtp-patch/mtp-patch-20261207.json in the repo names each tensor, and both sha256). Mantissa drafts from the updated layer's own file, so either version is taken from the user's PC.",
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+   "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+  ]
+ },
  "sources": {
   "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf": {
    "repo": "unsloth/Qwen4-35B-A3B-GGUF",

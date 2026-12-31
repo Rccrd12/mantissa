@@ -31,10 +31,11 @@ def args(**kw):
 
 class Choice(unittest.TestCase):
     def test_model_option(self):
-        for name in ("mistral-5-nano", "Mistral5", "nemochonk"):
+        for name, quant in {"mistral-5-nano": "Gyro-S", "Mistral5": "Gyro-S", "nemochonk": "Gyro-S",
+                            "mistral-5-nano-gyro-s": "Gyro-S", "mistral-5-nano-iq2_xxs": "UD-IQ2_XXS"}.items():
             a = args(model=name)
             self.assertIsNone(mantissa.model_option(a))
-            self.assertEqual((a.family, a.mistral5_quant), ("mistral5", "UD-IQ2_XXS"))
+            self.assertEqual((a.family, a.mistral5_quant), ("mistral5", quant))
         a = args(model="mistral-5-nano-q4_k_xl")
         self.assertIsNone(mantissa.model_option(a))
         self.assertEqual((a.family, a.mistral5_quant), ("mistral5", "UD-Q4_K_XL"))
@@ -58,17 +59,19 @@ class Choice(unittest.TestCase):
             self.assertRegex(f["revision"], r"^[0-9a-f]{40}$")
             self.assertEqual(list(f["files"]), mantissa.mistral5_parts(q))
             self.assertAlmostEqual(sum(f["files"].values()) / 1e9, mantissa.MISTRAL5_QUANTS[q][1], 2)
-            self.assertEqual(model_pull.MISTRAL5_OTHER[mantissa.mistral5_id(q)], (q, mantissa.MISTRAL5_QUANTS[q][1]))
+            ident = mantissa.mistral5_id(q)
+            self.assertEqual(model_pull.MISTRAL5_OTHER.get(ident, (model_pull.MISTRAL5[2], model_pull.MODEL_GB[ident])),
+                             (q, mantissa.MISTRAL5_QUANTS[q][1]))
             self.assertIn(f"AgentionAI {q}", mantissa.Q.shown("mistral5", q))
         with patch.object(model_pull, "mistral5_offered", return_value=True):
             rows = {r["id"]: r for r in model_pull.catalog(ROOT, ccs=[86], other_sizes={})}
-        self.assertEqual((rows["mistral-5-nano-gyro-s"]["quant"], rows["mistral-5-nano-q2_k_xl"]["quant"]),
+        self.assertEqual((rows["mistral-5-nano"]["quant"], rows["mistral-5-nano-q2_k_xl"]["quant"]),
                          ("AgentionAI Gyro-S", "unsloth UD-Q2_K_XL"))
         self.assertEqual(models.gguf_quant("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"), "Gyro-M-Fast")
 
     def test_ista(self):
         """ISTA-DASLab's file: its own repository at one commit, its bytes and sha256, its maker named on the page and in
-        a config's label; the default stays unsloth's."""
+        a config's label; the default is another."""
         self.assertEqual(tuple(mantissa.MISTRAL5_GSQ), Q.MISTRAL5_GSQ)
         for q in Q.MISTRAL5_GSQ:                         # (the other four: the same types, not run)
             f = mantissa.mistral5_form(q)
@@ -92,7 +95,7 @@ class Choice(unittest.TestCase):
             row = next(r for r in model_pull.catalog(ROOT, ccs=[86], other_sizes={}) if r["id"] == ident)
         self.assertEqual((row["quant"], row["by"], row["key"], row["group"]), (f"ISTA-DASLab {q}", "ISTA-DASLab", q, "other"))
         self.assertEqual(Q.shown("mistral5", q), f"Mistral-5-Nano · ISTA-DASLab {q}")
-        self.assertEqual(mantissa.MISTRAL5_QUANT, "UD-IQ2_XXS")
+        self.assertEqual(mantissa.MISTRAL5_QUANT, "Gyro-S")
 
     def test_the_card(self):
         self.assertIsNone(mantissa.mistral5_gpu({"gpus": [GPU(61, 8.0)]}))
@@ -107,7 +110,7 @@ class SetUp(unittest.TestCase):
         self.exe = self.d / "build" / "mantissa-nemochonk.exe"
         self.exe.write_bytes(b"x")
 
-    def run_setup(self, quant="UD-IQ2_XXS", model="mistral-5-nano"):
+    def run_setup(self, model="mistral-5-nano", file=None, quant="Gyro-S"):
         offered = []
 
         def offer(a, what, d, shards, m=None, extra_gb=0, addon=False):
@@ -138,26 +141,28 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
             a = args(models_dir=str(self.d / "models"), model=model)
             self.assertIsNone(mantissa.model_option(a))
+            if file:                                   # (as the setup's card and --add-model give it)
+                mantissa.add_model_route(a, {"family": "mistral5", "listed": quant, "path": str(file)})
             cfg = mantissa.set_up(a, {})
         return cfg, offered
 
     def test_a_setup(self):
         cfg_path, offered = self.run_setup()
-        self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano.json")
+        self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano-gyro-s.json")
         d = self.d / "models" / mantissa.MISTRAL5_DIR
-        self.assertEqual([o[1] for o in offered], [["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"],
+        self.assertEqual([o[1] for o in offered], [["NemoChonk-Nano-95B-A7B-Gyro-S.gguf"],
                                                    [mantissa.MISTRAL5_MTP]])
         cfg = json.loads(cfg_path.read_text())
         self.assertEqual(cfg["exe"], str(self.exe))
-        self.assertEqual(cfg["args"], ["--model", str(d / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"),
-                                       "--max-context", "32768", "--mtp", str(d / mantissa.MISTRAL5_MTP)])
+        self.assertEqual(cfg["args"], ["--model", str(d / "NemoChonk-Nano-95B-A7B-Gyro-S.gguf"),
+                                       "--max-context", "65536", "--mtp", str(d / mantissa.MISTRAL5_MTP)])
         self.assertEqual(cfg["tokenizer"], str(d / "mistral5" / "tokenizer"))
         self.assertEqual(cfg["env"], mantissa.MISTRAL5_ENV)
         self.assertEqual((cfg["model_name"], cfg["installer"]["family"], cfg["installer"]["quant"]),
-                         ("mistral-5-nano", "mistral5", "UD-IQ2_XXS"))
+                         ("mistral-5-nano", "mistral5", "Gyro-S"))
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 0.7, "top_p": 0.95}, "low"))
-        self.assertEqual((Q.family_of(cfg), Q.config_key(cfg)), ("mistral5", "UD-IQ2_XXS"))
-        self.assertEqual(models.quant_label(cfg, cfg_path), "UD-IQ2_XXS")
+        self.assertEqual((Q.family_of(cfg), Q.config_key(cfg)), ("mistral5", "Gyro-S"))
+        self.assertEqual(models.quant_label(cfg, cfg_path), "AgentionAI Gyro-S")
         # Drafting off on the Models page keeps the head's file, and on again puts it back
         off = models.apply(cfg, {"draft": "none"})
         self.assertNotIn("--mtp", off["args"])
@@ -166,8 +171,19 @@ class SetUp(unittest.TestCase):
         with self.assertRaises(ValueError):
             models.apply(cfg, {"cache_gb": 4})        # (not a flag mantissa-nemochonk takes)
 
+    def test_a_file_of_the_list_on_this_pc_is_used_where_it_is(self):
+        mine = self.d / "Downloads" / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+        mine.parent.mkdir()
+        mine.write_bytes(b"g")
+        with patch.dict(mantissa.MISTRAL5_QUANTS, {"UD-IQ2_XXS": (mine.name, 1e-9, "")}):
+            cfg_path, offered = self.run_setup("mistral-5-nano-iq2_xxs", mine, "UD-IQ2_XXS")
+            self.assertEqual([o[1] for o in offered], [[mantissa.MISTRAL5_MTP]])       # (its drafter only)
+            args = json.loads(cfg_path.read_text())["args"]
+            self.assertEqual(args[:2], ["--model", str(mine)])
+            self.assertEqual(json.loads(self.run_setup("mistral-5-nano-iq2_xxs")[0].read_text())["args"], args)   # (set up again: still there)
+
     def test_set_up_again(self):
-        # the pass the setup wrote before (2048) becomes today's; a value of the user's stays
+        # what the setup wrote before (a pass of 2048, 8 or 12 threads on every CPU) goes; a value of the user's stays
         cfg_path, _ = self.run_setup()
         cfg = json.loads(cfg_path.read_text())
         for old, now in (("2048", mantissa.MISTRAL5_ENV["NEMO_BATCH"]), ("4096", "4096")):
@@ -176,11 +192,25 @@ class SetUp(unittest.TestCase):
             shutil.rmtree(self.d / "models")
             env = json.loads(self.run_setup()[0].read_text())["env"]
             self.assertEqual((env["NEMO_BATCH"], env["NEMO_CPU_THREADS"]), (now, "6"))
+        for old in ("8", "12"):
+            cfg["env"] = {**mantissa.MISTRAL5_ENV, "NEMO_CPU_THREADS": old}
+            cfg["args"] = [*cfg["args"][:4], "--cpu-threads", "5"]      # (Tune for this PC's: kept)
+            cfg_path.write_text(json.dumps(cfg))
+            shutil.rmtree(self.d / "models")
+            again = json.loads(self.run_setup()[0].read_text())
+            self.assertEqual(again["env"], mantissa.MISTRAL5_ENV)
+            self.assertEqual(again["args"][4:6], ["--cpu-threads", "5"])
+
+    def test_a_pc_too_small_is_told_before_the_download(self):
+        with patch.object(mantissa, "mem_gb", return_value=(15.7, 10.0)), patch.object(mantissa.PF, "drive_kind", return_value="hdd"), \
+                patch.object(mantissa, "warn") as warn:
+            self.run_setup()
+        self.assertIn("Much slower on this PC: it needs 32 GB of RAM, or an NVMe SSD.", [c.args[0] for c in warn.call_args_list])
 
     def test_ista_beside_the_default(self):
-        """A config of its own beside UD-IQ2_XXS's, with the MTP head and the tokenizer they share."""
+        """A config of its own beside the default's, with the MTP head and the tokenizer they share."""
         first, _ = self.run_setup()
-        cfg_path, offered = self.run_setup("GSQ-RCO-IQ2_XXS", "mistral-5-nano-gsq-rco-iq2_xxs")
+        cfg_path, offered = self.run_setup("mistral-5-nano-gsq-rco-iq2_xxs")
         self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano-gsq-rco-iq2_xxs.json")
         d = self.d / "models" / mantissa.MISTRAL5_DIR
         self.assertEqual([o[1] for o in offered], [["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"]])
@@ -190,8 +220,18 @@ class SetUp(unittest.TestCase):
         self.assertEqual({k: cfg[k] for k in ("tokenizer", "env", "sampling")}, {k: was[k] for k in ("tokenizer", "env", "sampling")})
         self.assertEqual(models.quant_label(cfg, cfg_path), "ISTA-DASLab GSQ-RCO-IQ2_XXS")
 
+    def test_what_was_set_up_before_the_default_changed(self):
+        """UD-IQ2_XXS set up by 2.2.1 or before, in the config without a quant in its name: the new default gets a config
+        of its own and leaves it as it is, and its own setup finds it again."""
+        old, _ = self.run_setup("mistral-5-nano-iq2_xxs")
+        self.assertEqual(old.name, "mantissa-mistral-5-nano.json")
+        was = old.read_text()
+        self.assertIn("UD-IQ2_XXS.gguf", was)
+        self.assertNotEqual(self.run_setup()[0], old)
+        self.assertEqual(old.read_text(), was)
+
     def test_a_file_in_two_parts(self):
-        cfg_path, offered = self.run_setup("UD-Q4_K_XL", "mistral-5-nano-q4_k_xl")
+        cfg_path, offered = self.run_setup("mistral-5-nano-q4_k_xl")
         self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano-q4_k_xl.json")
         self.assertEqual(offered[0][1], ["NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
                                          "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"])
@@ -207,8 +247,8 @@ class Catalog(unittest.TestCase):
                 patch.object(model_pull, "IK2_EXE", Path(tmp) / "none"):
             got = [m for m in model_pull.catalog(Path(tmp), ccs=[120], other_sizes={}) if m["family"] == "mistral5"]
             self.assertEqual([(m["id"], m["group"], m["quant"]) for m in got][:2],
-                             [("mistral-5-nano", "model", "unsloth UD-IQ2_XXS"),
-                              ("mistral-5-nano-q2_k_xl", "other", "unsloth UD-Q2_K_XL")])
+                             [("mistral-5-nano", "model", "AgentionAI Gyro-S"),
+                              ("mistral-5-nano-iq2_xxs", "other", "unsloth UD-IQ2_XXS")])
             self.assertEqual(len(got), 13)
             self.assertEqual([m for m in model_pull.catalog(Path(tmp), ccs=[61], other_sizes={})
                               if m["family"] == "mistral5"], [])

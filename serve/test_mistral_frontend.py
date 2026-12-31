@@ -96,6 +96,7 @@ class MistralTemplate(unittest.TestCase):
     def test_recognised(self):
         self.assertTrue(self.t.mistral)
         self.assertFalse(self.t.qwen or self.t.gemma4 or self.t.inkling)
+        self.assertEqual(self.t.thinking_levels, ("none", "low", "high", "max"))
 
     def test_levels(self):
         head = '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "%s"}[/MODEL_SETTINGS]'
@@ -259,6 +260,28 @@ class MistralPictures(unittest.TestCase):
             self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
         with patch.object(server, "engine_takes_vision", return_value=False):   # (an engine from before the pictures)
             self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf"])
+
+    def test_the_threads_are_the_engines(self):
+        """An engine that picks its CPU threads from the CPU: the 8 or 12 an older setup wrote on every PC go, a number of
+        the user's stays.  One from before: both stay, and --cpu-threads, which it would stop at, is left out."""
+        cfg = lambda n: {"exe": "build/mantissa-nemochonk.exe", "args": ["--model", "m.gguf", "--cpu-threads", "5"],   # noqa: E731
+                         "env": {"NEMO_CPU_THREADS": n, "NEMO_BATCH": "8192"}}
+        for new, said, want in ((True, "8", None), (True, "12", None), (True, "6", "6"), (False, "8", "8")):
+            with patch.object(server, "engine_help", return_value="--mtp --cpu-threads" if new else "--mtp"), \
+                    patch.dict(server.os.environ):
+                server.os.environ.pop("NEMO_CPU_THREADS", None)
+                env = server.child_env(cfg(said))
+                self.assertEqual((env.get("NEMO_CPU_THREADS"), env["NEMO_BATCH"]), (want, "8192"))
+                self.assertEqual("--cpu-threads" in server.engine_args(cfg(said)), new)
+
+    def test_the_threads_on_the_models_page(self):
+        from serve import models
+        cfg = {"exe": "build/mantissa-nemochonk.exe", "args": ["--model", "m.gguf", "--max-context", "32768"], "gpu": [0], "installer": {"family": "mistral5"}}
+        four = models.apply(cfg, {"cpu_threads": 4})
+        self.assertEqual(models.settings_of(four)["cpu_threads"], 4)
+        self.assertEqual(models.apply(four, {"cpu_threads": None})["args"], cfg["args"])
+        with self.assertRaises(ValueError):
+            models.apply(cfg, {"cpu_threads": 0})
 
 
 if __name__ == "__main__":

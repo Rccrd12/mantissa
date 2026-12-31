@@ -18,6 +18,7 @@ expert type without a GPU kernel, a type the reader cannot size), 0 otherwise.  
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import sys
@@ -29,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gguf_inspect as GI  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 
 API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
@@ -126,8 +128,8 @@ def quant_of(path: str) -> str | None:
     end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj), a drafter (mtp*, the
     MTP/ folder, Inkling's DSpark: dspark*, dspark/) or no match."""
     name = path.rsplit("/", 1)[-1]
-    if name.lower().startswith(NOT_A_QUANT) or path.lower().startswith(("mtp/", "dspark/")):
-        return None                                   # (a projector, a drafter: not a quant of the model)
+    if name.lower().startswith(NOT_A_QUANT) or path.lower().startswith(("mtp/", "dspark/", "ngram/")):
+        return None                                   # (a projector, a drafter, an n-gram table: not a quant of the model)
     if "/" in path:
         return path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
     stem = SHARD_RE.sub("", name)
@@ -170,6 +172,11 @@ def quants(files: list[dict], repo: str | None = None) -> dict[str, list[dict]]:
     return dict(sorted(by.items(), key=lambda kv: sum(f["size"] for f in kv[1])))
 
 
+def resolve_url(repo: str, revision: str, folder: str, name: str) -> str:
+    """A file's address on Hugging Face at a commit (folder "": the repository's top)."""
+    return f"https://huggingface.co/{repo}/resolve/{revision}/{folder + '/' if folder else ''}{name}"
+
+
 def projector(files: list, beside: str = "") -> dict | str | None:
     """The image encoder (llama.cpp's mmproj) among a repository's files (tree()'s) or a folder's file names: the F16
     one first, of those in the model's own folder (`beside`: its path) or at the root; None: it has none."""
@@ -185,6 +192,64 @@ def projector(files: list, beside: str = "") -> dict | str | None:
     return min(found, key=lambda f: (rank(f), path(f))) if found else None
 
 
+def _plain_name(text) -> str:
+    """A model's name without what differs between its files: "mmproj-Qwen4-35B-A3B-BF16.gguf" and "Qwen4 35B A3B" are
+    both "qwen435ba3b"; "" when nothing is left ("mmproj-F16.gguf")."""
+    t = re.sub(r"\.gguf$", "", SHARD_RE.sub("", str(text or "")), flags=re.I)
+    t = re.sub(r" \(\d+\)$", "", t)
+    t = re.sub(r"[-_.](?:UD-)?(?:I?Q\d\w*|BF16|F16|F32)$", "", t, flags=re.I)
+    t = re.sub(r"(?i)(?:^|[-_. ])(?:mmproj|model|bf16|f16|f32)(?=$|[-_. ])", " ", t)
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def _names_of(md: dict, file: str) -> set:
+    """The names a GGUF's header and file give its model, plain (_plain_name): its own, and what it was made from."""
+    n = md.get("general.base_model.count")
+    keys = ["general.name"] + [f"general.base_model.{i}.name" for i in range(n if isinstance(n, int) else 1)]
+    return {x for x in map(_plain_name, [*(md.get(k) for k in keys), file]) if x}
+
+
+@functools.lru_cache(maxsize=256)
+def _projector_header(path: str, size: int, mtime: int) -> tuple:
+    """(the widths a projector gives its pictures, the names of its model): read once while the file is the same."""
+    g = GGUFFile(Path(path))
+    wide = {g.metadata.get(f"clip.{k}projection_dim") for k in ("", "vision.", "audio.")}
+    wide |= {t.shape[0] for t in g.tensors if re.fullmatch(r"mm\..*bias", t.name) and t.shape}
+    return frozenset(w for w in wide if isinstance(w, int)), frozenset(_names_of(g.metadata, Path(path).name))
+
+
+def projector_beside(gguf: Path, md: dict | None = None) -> Path | None:
+    """The image encoder of a GGUF on this PC, among the files of its folder, or None.  It must give pictures as wide as
+    the model's own text (llama.cpp refuses any other), and name the same model - unless the folder has no other model:
+    then it is this one's.  md: the model's header, when it is read already."""
+    names = sorted(x.name for x in gguf.parent.glob("*.gguf"))
+    if not any("mmproj" in n.lower() for n in names):
+        return None
+    try:
+        md = md if md is not None else GGUFFile(gguf).metadata
+    except Exception:  # noqa: BLE001 - a header it can't read: no picture for it
+        return None
+    width = md.get(f"{md.get('general.architecture')}.embedding_length")
+    mine = _names_of(md, gguf.name)
+    alone = {GI.shard_names(n)[0] for n in names if not n.lower().startswith(NOT_A_QUANT) and "mmproj" not in n.lower()}
+    fits = []
+    for n in names:
+        if "mmproj" not in n.lower():
+            continue
+        f = gguf.parent / n
+        try:
+            st = f.stat()
+            wide, its = _projector_header(str(f), st.st_size, st.st_mtime_ns)
+        except Exception:  # noqa: BLE001 - damaged, or gone
+            continue
+        if wide and width and width not in wide:
+            continue
+        if len(alone) < 2 or any(x.startswith(y) or y.startswith(x) for x in mine for y in its):
+            fits.append(n)
+    name = projector(fits)
+    return gguf.parent / name if name else None
+
+
 def check(repo: str, sha: str, first: str, opener=None, chunk: int = 1 << 20) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
     it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),
@@ -195,9 +260,45 @@ def check(repo: str, sha: str, first: str, opener=None, chunk: int = 1 << 20) ->
 
 
 def check_local(path) -> dict:
-    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk."""
+    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk.  And "short":
+    [(name, bytes, the bytes a whole one has)] of its files cut short; "not_a_model": what it is, when it is a file
+    that goes with a model (not_a_model()); "metadata": the header's."""
     f0, files, _ = GI.open_model(str(path))
-    return verdict(GI.inspect(f0, files), 0)
+    short = [(f.path.name, f.path.stat().st_size, f.whole_size()) for f in files
+             if f.path.stat().st_size < f.whole_size()]
+    what = not_a_model(f0, files)
+    if what:                                           # (no layers to look at)
+        c = {"ok": False, "problems": [f"it is {what}, not a model"], "types": {},
+             "architecture": f0.metadata.get("general.architecture"), "name": f0.metadata.get("general.name")}
+    else:
+        c = verdict(GI.inspect(f0, files), 0)
+    return {**c, "short": short, "not_a_model": what, "metadata": f0.metadata}
+
+
+def not_a_model(f0, files: list) -> str | None:
+    """What a GGUF is when it goes with a model and is not one itself, by its header - an image encoder, a vocabulary
+    with no weights, an n-gram table, a drafter's layer, an adapter -, or None."""
+    kind = str(f0.metadata.get("general.type") or "model")
+    names = [t.name for f in files for t in f.tensors]
+    layers = {int(m.group(1)) for m in map(GI.LAYER_RE.match, names) if m}
+    if kind == "mmproj" or f0.metadata.get("general.architecture") == "clip":
+        return "an image encoder"
+    if kind == "imatrix":
+        return "an importance matrix"
+    if kind == "adapter":
+        return "an adapter"
+    if not names:
+        return "a vocabulary without a model"
+    if all(n.startswith("per_layer_token_embd") for n in names):
+        return "an n-gram table"
+    if layers and 0 not in layers:                     # (Qwen's MTP layer in a file of its own: blk.40 alone)
+        return "a drafter"
+    return None
+
+
+def unread_text(types) -> str:
+    """What a file with weights of `types`, which no engine here reads, says to who picked it."""
+    return f"Mantissa can't read its {', '.join(sorted(types))} weights, so pick another quant"
 
 
 def verdict(rep: dict, fetched: int) -> dict:
@@ -205,12 +306,9 @@ def verdict(rep: dict, fetched: int) -> dict:
     problems = []
     if not rep["engine"]:
         problems.append(f"no Mantissa engine runs the architecture {rep['architecture']}")
-    if rep["types_without_gpu_kernel"]:
-        problems.append("no GPU expert kernel for " + ", ".join(rep["types_without_gpu_kernel"]))
-    if rep.get("dense_types_unread"):
-        problems.append("the engine does not read weights in " + ", ".join(rep["dense_types_unread"]))
-    if rep["unknown_types"]:
-        problems.append("types the reader cannot size: " + ", ".join(sorted(rep["unknown_types"])))
+    unread = {*rep["types_without_gpu_kernel"], *(rep.get("dense_types_unread") or []), *rep["unknown_types"]}
+    if unread:                                         # (which of the three it is: the fields below)
+        problems.append(unread_text(unread))
     q = rep.get("qwen4exp") or {}
     problems += [f"the Qwen4 engine refuses it: {r}" for r in q.get("refused", [])]
     return {"ok": not problems, "problems": problems, "architecture": rep["architecture"], "name": rep["name"],

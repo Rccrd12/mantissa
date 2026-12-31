@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import pathlib
 import re
 import sys
@@ -215,6 +216,13 @@ def shard_names(name: str) -> list[str]:
         return [name]
     n = int(m.group(2))
     return [name[:m.start()] + f"-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+
+
+def named_path(p: pathlib.Path) -> pathlib.Path:
+    """A file's whole path, links followed - but not to a file of another name: Hugging Face's cache links the model's
+    names to blobs named by their sha256, where a shard's others would not be found."""
+    real = p.resolve()
+    return real if real.name.lower() == p.name.lower() else pathlib.Path(os.path.abspath(p))
 
 
 def open_model(spec: str, revision: str = "main", opener=None, chunk: int = 1 << 20) -> tuple[GGUFFile, list[GGUFFile], int]:
