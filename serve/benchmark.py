@@ -496,7 +496,12 @@ class Benchmark:
         text, need = self._text, tokens * 4                # (about four characters a token, then as many as it takes)
         while len(text) < need * 2 + 4000:
             text += "\n\n" + self._text
-        at = text.find("\n", random.randrange(len(text) - need * 2 - 1000)) + 1
+        read = self.__dict__.setdefault("_read", set())    # (a long line is hit often: the places taken are not taken again)
+        for _ in range(50):
+            at = text.find("\n", random.randrange(len(text) - need * 2 - 1000)) + 1
+            if at not in read:
+                break
+        read.add(at)
         for _ in range(2):
             need = min(need * 2, round(need * tokens / max(1, len(self.svc.tok.encode(text[at:at + need])))))
         return DOCUMENT.format(text=text[at:at + need].strip())

@@ -175,46 +175,84 @@ class Runs(Folder):
         cfg = qwen(self.d)
         e = M.engines(cfg)
         self.assertEqual(e["mantissa"], {"why": None, "draft": ["mtp", "none"], "now": {"draft": "mtp", "images": True}})
-        self.assertEqual(e["llama"], {"why": None, "draft": ["mtp", "none"], "now": {"draft": "none", "images": True}})
-        on = M.apply(EC.pick(cfg, "llama"), {"draft": "mtp", "images": False})
-        self.assertEqual(M.engines(on)["llama"]["now"], {"draft": "mtp", "images": False})
+        self.assertEqual(e["llama"], {"why": None, "draft": ["mtp", "none"], "now": {"draft": "mtp", "images": True}})
+        on = M.apply(EC.pick(cfg, "llama"), {"draft": "none", "images": False})
+        self.assertEqual(M.engines(on)["llama"]["now"], {"draft": "none", "images": False})
         self.assertEqual(M.engines(on)["mantissa"], e["mantissa"])
         gyro = M.engines(qwen(self.d, "Gyro", TQ2_T))["llama"]
         self.assertEqual((gyro["draft"], "Gyro" in gyro["why"]), ([], True))
 
 
 class Drafting(Folder):
-    def test_with_the_mtp_layers_in_the_model(self):
+    MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+
+    def dense(self, arch="qwen35", **more):
+        """A dense model on llama.cpp only, with its own MTP layers when `more` gives it nextn_predict_layers."""
+        tensors = (("blk.4.nextn.x.weight", Q4_K),) if more else (("blk.4.x.weight", Q4_K),)
+        f = gguf(self.d / f"{arch}{len(more)}.gguf", arch, tensors, block_count=5, **more)
+        return {"exe": str(L.exe(self.home)), "args": ["--model", str(f), "--max-context", "8192"], "gpu": [0],
+                "installer": {"family": "llama"}}
+
+    def test_on_by_default_with_the_mtp_layers_in_the_model(self):
         on = EC.pick(qwen(self.d), "llama")
-        self.assertEqual((M.choices(on)["draft"], M.settings_of(on)["draft"]), (["mtp", "none"], "none"))
-        new = M.apply(on, {"draft": "mtp"})
-        self.assertEqual(M.llama_args(new)[4:-2], ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
-        self.assertEqual((M.settings_of(new)["draft"], M.settings_of(new)["more"]), ("mtp", ""))
-        self.assertEqual(M.apply(new, {"draft": "none"})["llama"]["args"], on["llama"]["args"])
+        self.assertEqual((M.choices(on)["draft"], M.settings_of(on)["draft"]), (["mtp", "none"], "mtp"))
+        self.assertEqual(M.llama_args(on)[4:-2], self.MTP)
+        off = M.apply(on, {"draft": "none"})
+        self.assertEqual((M.llama_args(off)[4:-2], M.settings_of(off)["draft"], M.settings_of(off)["more"]), ([], "none", ""))
+        self.assertEqual(M.apply(off, {"draft": "mtp"})["llama"]["args"], on["llama"]["args"])
+
+    def test_a_dense_model(self):
+        cfg = self.dense(nextn_predict_layers=1)
+        self.assertEqual((M.choices(cfg)["draft"], M.llama_args(cfg)[4:]), (["mtp", "none"], self.MTP))
+        self.assertEqual(M.llama_args(M.apply(cfg, {"draft": "none"})), cfg["args"])
+        for other in (self.dense(), self.dense("llama", nextn_predict_layers=1)):      # (none, or some llama.cpp doesn't use)
+            self.assertEqual((M.choices(other)["draft"], M.settings_of(other)["draft"], M.llama_args(other)),
+                             ([], "none", other["args"]))
 
     def test_with_a_drafter_of_its_own(self):
         """Gemma 4's drafter is a file: on or switched off for its own engine, llama.cpp takes it."""
         f, mtp = gguf(self.d / "g.gguf", "gemma4", expert_count=64), gguf(self.d / "mtp.gguf", "gemma4-assistant")
         cfg = {"exe": "/b/mantissa-gemma4", "args": ["--model", str(f), "--max-context", "32768"], "gpu": [0],
                "mtp_off": str(mtp), "installer": {"family": "gemma4"}}
-        new = M.apply(EC.pick(cfg, "llama"), {"draft": "mtp"})
-        self.assertEqual(M.flag(M.llama_args(new), "--spec-draft-model"), str(mtp))
-        self.assertNotIn(str(mtp), json.dumps(new["llama"]))      # (found again each time: the file may move)
+        on = EC.pick(cfg, "llama")
+        self.assertEqual(M.llama_args(on)[4:], [*self.MTP, "--spec-draft-model", str(mtp)])
+        self.assertNotIn(str(mtp), json.dumps(on["llama"]))       # (found again each time: the file may move)
         del cfg["mtp_off"]
         with self.assertRaisesRegex(ValueError, "Drafting"):
             M.apply(EC.pick(cfg, "llama"), {"draft": "mtp"})
 
-    def test_not_for_a_model_it_was_not_run_with(self):
-        f = gguf(self.d / "d.gguf", "deepseek2", (("blk.4.nextn.x.weight", Q4_K),), block_count=5, nextn_predict_layers=1)
-        self.assertFalse(EC.can_draft({"args": ["--model", str(f)], "installer": {"family": "moe"}}))
+    def test_with_the_drafter_the_setup_found(self):
+        df = gguf(self.d / "x-DFlash.gguf", "dflash")
+        cfg = {**self.dense(), "drafter": str(df)}
+        self.assertEqual((M.choices(cfg)["draft"], M.settings_of(cfg)["draft"]), (["dflash", "none"], "dflash"))
+        self.assertEqual(M.llama_args(cfg)[4:], ["--spec-type", "draft-dflash", "--spec-draft-n-max", "7",
+                                                 "--spec-draft-model", str(df)])
+        off = M.apply(cfg, {"draft": "none"})
+        self.assertEqual((M.llama_args(off), off["drafter"]), (cfg["args"], str(df)))
+        self.assertEqual((M.drafter_of(cfg), M.parts(cfg)["dflash2"], M.parts(cfg)["mtp"]), (df, df.stat().st_size, None))
+        df.unlink()
+        self.assertEqual((M.choices(cfg)["draft"], M.llama_args(cfg)), ([], cfg["args"]))
+
+    def test_written_by_hand(self):
+        """In "more", the user's word: the tokens a round, another drafter, or another way to draft."""
+        cfg, df = self.dense(nextn_predict_layers=1), gguf(self.d / "mine.gguf", "dflash")
+        new = M.apply(cfg, {"more": "--spec-draft-n-max 4"})
+        self.assertEqual(M.llama_args(new)[4:], ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"])
+        self.assertEqual(M.settings_of(new)["more"], "--spec-draft-n-max 4")
+        new = M.apply(cfg, {"more": f"-md '{df}'"})
+        self.assertEqual((M.choices(new)["draft"], M.flag(M.llama_args(new), "--spec-type")), (["dflash", "none"], "draft-dflash"))
+        off = M.apply(new, {"draft": "none"})                      # (llama.cpp would load the file even so)
+        self.assertEqual(M.llama_args(off), cfg["args"])
+        new = M.apply(cfg, {"more": "--spec-type ngram-mod"})
+        self.assertEqual((M.llama_args(new)[4:], M.settings_of(new)["draft"]), (["--spec-type", "ngram-mod"], "none"))
 
 
 class Settings(Folder):
     BASE = ["--model", "m.gguf", "--max-context", "8192"]
 
     def write(self, args, **new):
-        before = LS.read(args)
-        return LS.write(args, {**before, **new}, before, True, M._num)
+        before = LS.read(args, "mtp")
+        return LS.write(args, {**before, **new}, before, "mtp", M._num)
 
     def test_as_arguments_and_back(self):
         a = self.write(self.BASE, reserve_mib=512, expert_mib=3500, cpu_threads=10, prefill_chunk=2048, kv="q8_0",
@@ -222,13 +260,16 @@ class Settings(Folder):
         self.assertEqual(a, self.BASE + ["--fit-target", "512", "--moe-cache-mib", "3500", "--threads", "10", "--ubatch-size",
                                          "2048", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on",
                                          "--override-tensor", "a b=CPU"])
-        got = LS.read(a)
+        got = LS.read(a, "mtp")
         self.assertEqual(got, {"reserve_mib": 512, "expert_mib": 3500, "cpu_threads": 10, "prefill_chunk": 2048, "kv": "q8_0",
-                               "draft": "none", "more": '--flash-attn on --override-tensor "a b=CPU"'})
+                               "draft": "mtp", "more": '--flash-attn on --override-tensor "a b=CPU"'})
         self.assertEqual(self.write(a, reserve_mib=None, expert_mib=None, cpu_threads=None, prefill_chunk=None, kv="fp16",
                                     more=""), self.BASE)
-        self.assertEqual(LS.read(self.BASE), {"reserve_mib": None, "expert_mib": None, "cpu_threads": None,
-                                              "prefill_chunk": None, "kv": "fp16", "draft": "none", "more": ""})
+        self.assertEqual(LS.read(self.BASE, "mtp"), {"reserve_mib": None, "expert_mib": None, "cpu_threads": None,
+                                                     "prefill_chunk": None, "kv": "fp16", "draft": "mtp", "more": ""})
+        off = self.write(self.BASE, draft="none")
+        self.assertEqual((off, LS.read(off, "mtp")["draft"], LS.read(off)["more"]), (self.BASE + ["--spec-type", "none"], "none", ""))
+        self.assertEqual(self.write(off, draft="mtp"), self.BASE)
 
     def test_nothing_changed_is_nothing_written(self):
         a = ["--threads", "6", *self.BASE, "-ub", "1024", "--cpu-weights", "900"]     # (another order, a short name)

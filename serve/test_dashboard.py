@@ -172,6 +172,9 @@ class Dashboard(unittest.TestCase):
             ({"mtp": 1, "lookup": 3}, {"args": ["--mtp", "m", "--mtp-max-t", "1"]}, ["Lookup"]),
             ({"mtp": 1}, {"args": ["--mtp", "m", "--mtp-max-t", "3"]}, ["MTP"]),
             ({"mtp": 1}, {"args": ["--mtp", "m", "--dflash2", "d", "--draft-switch"]}, ["MTP", "DFlash 2"]),
+            ({}, {"args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]}, ["MTP"]),            # (llama.cpp's)
+            ({}, {"args": ["--spec-type", "draft-dflash,ngram-mod"]}, ["DFlash", "ngram-mod"]),
+            ({}, {"args": ["--spec-type", "none"]}, []),
         ]
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):

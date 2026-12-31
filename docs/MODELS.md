@@ -262,7 +262,8 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 
 - pictures work when the model's repository has its image encoder, an `mmproj` file: the setup downloads it with the
   model (`--no-vision`: not) and the Models page has its **Images** switch; no videos;
-- **Drafting** is only for Qwen4 and Gemma 4, with their own MTP, and off until you turn it on;
+- **Drafting** is on for every model that has [a drafter](#the-drafter-of-a-model-on-llamacpp), until the tuning finds the
+  model faster without;
 - the loop guard works on the thinking, the answer and the same tool call made again and again; the text inside a tool
   call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
@@ -277,6 +278,36 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 Mantissa has not measured these models one by one: their speed is llama.cpp's. One was tried on an RTX 5070 Laptop (8 GB):
 Qwen3.5-9B Q4_K_M, images on and 16K of context, all on the GPU with 256 MiB, wrote at about 58 tok/s (46 after a prompt of
 12,000 tokens) and read that prompt at about 2,100.
+
+### The drafter of a model on llama.cpp
+
+A drafter guesses the next tokens and the model checks them all in one step, so the answer is the same and can come sooner.
+The setup looks for one in this order, and **Drafting** is then on:
+
+1. the model's own file, when it has the model's MTP layers and llama.cpp drafts with that architecture's;
+2. for a GGUF on this PC, its folder; for one from Hugging Face, its repository: a file named `mtp`, `dflash` or `dspark`;
+3. `tools/llama_drafters.json`, a list of drafters by the model they were made for, each at a fixed revision with its
+   sha256. A model made from one of those, that says so in its header or its name, gets the same drafter.
+
+The file's header is read before the download, and one made for a model of another size, vocabulary or architecture is left
+out. It goes in the model's folder, under `drafter`, and in the config as `"drafter"`. `--drafting off` skips all of it.
+
+Measured on an RTX 5070 Laptop (8 GB), Q4_K_M files whole on the GPU, 16K of context, images off, three answers of 200
+tokens at temperature 0.7, twice each:
+
+| Model | Drafting off | On | Drafter |
+| --- | --- | --- | --- |
+| Qwen3.5-9B | 57 tok/s | 105 tok/s | its MTP layers |
+| Qwen3.5-9B | 57 tok/s | 154 tok/s | DFlash 2, a file of 0.87 GB |
+| Qwen3.5-4B | 94 tok/s | 191 tok/s | DFlash 2, a file of 0.46 GB |
+
+A prompt of 4,096 tokens was read 5 to 13% slower with Drafting on.
+
+A drafter takes VRAM, 0.1 to 2 GB, kept free for it when the model is loaded: a larger context, images or a smaller card can
+move part of the model to the CPU. Where the model writes faster without, the
+[tuning for this PC](SETTINGS.md#a-model-on-llamacpp) turns Drafting off. If llama.cpp can't start with the drafter, the
+model starts without it. Another way to draft goes in **More llama.cpp options**: `--spec-draft-model FILE` for a drafter of
+yours, `--spec-draft-n-max N` for the tokens a round, or another `--spec-type`.
 
 ### llama.cpp in place of Mantissa's engine
 

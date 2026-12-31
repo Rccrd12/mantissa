@@ -34,6 +34,9 @@ def fake(argv: list) -> int:
     if "--override-tensor" in argv and (Path(opt("--model")).parent / "full").exists():
         print("0.00.001 E ggml_backend_cuda: failed to allocate CUDA0 buffer: out of memory", flush=True)
         return 1
+    if "--spec-draft-model" in argv and Path(opt("--spec-draft-model")).read_bytes() == b"bad":
+        print("0.00.001 E srv load_model: failed to load draft model", flush=True)
+        return 1
     if (Path(opt("--model")).parent / "broken").exists():
         return 3
     if "--mmproj" in argv and Path(opt("--mmproj")).read_bytes() == b"bad":
@@ -511,6 +514,24 @@ class OnLlama(unittest.TestCase):
         self.assertFalse(self.req("/health")[1]["images"])
         self.assertEqual(self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]})[0], 200)
 
+    def test_a_drafter_that_does_not_load_leaves_the_model_without(self):
+        drafter = self.d / "drafter.gguf"
+        drafter.write_bytes(b"x")
+        args = ["--model", str(self.gguf), "--max-context", "4096"]
+        eng = Engine(self.engine.spawn[0], [*args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "7", "--spec-draft-model",
+                                            str(drafter)], log=str(self.d / "log3"))
+        self.addCleanup(eng.close)
+        self.assertIn("draft-dflash", eng.spawn[1])
+        drafter.write_bytes(b"bad")
+        eng.lenient = False                                             # (a tuning is told)
+        with self.assertRaisesRegex(RuntimeError, "draft"):
+            eng.restart()
+        eng.lenient = True
+        with mock.patch("builtins.print") as said:
+            eng.restart()
+        self.assertIn("without", said.call_args[0][0])
+        self.assertEqual((eng.alive(), eng.spawn[1]), (True, args))
+
     def test_what_is_refused(self):
         s, b = self.chat("refuse")
         self.assertEqual((s, "no such thing" in b["error"]["message"]), (400, True))
@@ -558,6 +579,42 @@ class OnLlama(unittest.TestCase):
         self.assertEqual(target("--mmproj", "m"), "256")
         self.assertEqual(target("--mmproj", "m", "--fit-target", "2048"), "2048")   # (the config's own)
         self.assertIsNone(target("--mmproj", "m", "--fit", "off"))
+
+    def test_a_dflash_drafter_has_its_own_vram(self):
+        """llama.cpp doesn't count it: 256 MiB free beside its weights, its cache and the layers it reads."""
+        from tools.test_llama_drafter import gguf
+        with tempfile.TemporaryDirectory() as d:
+            sizes = {"embedding_length": 2048, "block_count": 4, "context_length": 262144, "target_layers": [2, 6, 10, 14, 18, 22],
+                     "attention.head_count_kv": 4, "attention.key_length": 128, "attention.value_length": 128}
+            whole, near, other = Path(d) / "whole.gguf", Path(d) / "near.gguf", Path(d) / "other.gguf"
+            whole.write_bytes(gguf("dflash", **sizes))
+            near.write_bytes(gguf("dflash", **sizes, **{"attention.sliding_window": 2048,
+                                                        "attention.sliding_window_pattern": [1, 1, 1, 0]}))
+            other.write_bytes(gguf("gemma4-assistant", **sizes))
+
+            def command(*more):
+                return L.LlamaEngine("x", ["--model", "m", "--max-context", "16384", *map(str, more)], start=False).command()
+
+            def value(cmd, name):
+                return cmd[cmd.index(name) + 1] if name in cmd else None
+            # (Qwen3.5-2B's: 32 MiB for each layer that sees the whole context, 4.5 for one that sees 2048 tokens, 24 read)
+            for file, more, mib in ((whole, [], 4 * 32 + 24 + 1), (near, [], 32 + 3 * 4.6 + 24 + 1),
+                                    (near, ["--ubatch-size", "1024"], 32 + 3 * 4.6 + 48 + 1),
+                                    (near, ["--batch-size", "2048"], 32 + 3 * 4.6 + 96 + 1)):
+                args = ["--max-context", "16384", "--spec-draft-model", str(file), *more]
+                self.assertAlmostEqual(L.drafter_mib(args), mib, delta=1)
+            took = L.drafter_mib(["--max-context", "16384", "--spec-draft-model", str(near)])
+            cmd = command("--spec-type", "draft-dflash", "--spec-draft-model", near)
+            self.assertEqual((value(cmd, "--fit-target"), value(cmd, "--spec-draft-n-ubatch")), (str(256 + took), "64"))
+            self.assertEqual(value(cmd, "--batch-size"), "512")
+            self.assertEqual(value(command("--spec-draft-model", near, "--ubatch-size", "2048"), "--batch-size"), "2048")
+            self.assertNotIn("--batch-size", command())
+            cmd = command("--fit-target", "1000", "--spec-draft-model", near, "--spec-draft-n-ubatch", "32")
+            self.assertEqual((value(cmd, "--fit-target"), cmd.count("--fit-target")), (str(1000 + took), 1))
+            self.assertEqual((value(cmd, "--spec-draft-n-ubatch"), cmd.count("--spec-draft-n-ubatch")), ("32", 1))
+            self.assertIsNone(value(command("--spec-draft-model", near, "--fit", "off"), "--fit-target"))
+            for file in (other, Path(d) / "gone.gguf"):
+                self.assertIsNone(value(command("--spec-draft-model", file), "--fit-target"))
 
     def test_its_threads_in_a_container(self):
         def threads(most, *more):

@@ -442,7 +442,7 @@ function tuneOrResult(m) {
 // the last tuning's result (GET /api/models' "tuned": setup.calibrate_config's record), in a dialog: shown once by itself
 // after a tuning ends, then from Tune for this PC and the Engine settings
 const pct = (g) => `${g >= 1 ? "+" : "−"}${fmt(Math.abs((g - 1) * 100), 1)}%`;
-const DRAFTERS = {dflash2: "DFlash 2", mtp: "MTP", auto: "Auto", none: "off"};
+const DRAFTERS = {dflash2: "DFlash 2", dflash: "DFlash", mtp: "MTP", auto: "Auto", none: "off"};
 const tunedValue = (v) => (v === null || v === undefined ? "default" : v === "0" ? "off" : esc(DRAFTERS[v] || v));
 // the drafter a tuning switched to (installer.tuned.changed's "drafting"), or null
 const tunedDrafter = (t) => ((t && t.changed) || []).find((c) => c.flag === "drafting") || null;
@@ -675,7 +675,8 @@ function fieldsOf(m, d) {
 const LLAMA_KV = [{id: "fp16", label: "FP16", title: "Exact, the largest"}, {id: "q8_0", label: "Q8_0", title: "About half the size"},
                   {id: "q4_0", label: "Q4_0", title: "The smallest"}];
 function llamaFields(m, d, s, ch, gpus) {
-  const free = d.images ? "256" : "1024";              // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder)
+  // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder or a DFlash drafter)
+  const free = d.images || d.draft === "dflash" ? "256" : "1024";
   const num = ({label, k, flag, hint, ph, unit}) => html`<${Row} label=${label} flag=${flag} changed=${ch(k)} hint=${hint}
       warn=${whole(d[k]) ? null : "A whole number, or empty."}>
       <${Num} label=${label} value=${d[k]} ph=${ph} unit=${unit} on=${(v) => setDraft({[k]: v})}/><//>`;
@@ -683,9 +684,9 @@ function llamaFields(m, d, s, ch, gpus) {
     {label: "Model", rows: [contextRow(m, d, ch, {}, ["kv"]),
       m.choices.images ? html`<${Row} label="Images" flag="vision" changed=${ch("images")} hint="Lets the model read images.">
         <${Switch} label="Images" on=${d.images} onChange=${(v) => setDraft({images: v})}/><//>` : null,
-      m.choices.draft.includes("mtp") ? html`<${Row} label="Drafting" flag="--spec-type" changed=${ch("draft")}
+      m.choices.draft.length ? html`<${Row} label="Drafting" flag="--spec-type" changed=${ch("draft")}
         hint="Guesses the next words. Helps most when the whole model fits in VRAM.">
-        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+        <${Seg} label="Drafting" value=${d.draft} options=${m.choices.draft.map((id) => ({id, label: id === "none" ? "Off" : DRAFTERS[id]}))}
           onChange=${(v) => setDraft({draft: v})}/><//>` : null].filter(Boolean)},
     {label: "GPUs and memory", rows: [gpus,
       num({label: "VRAM kept free", k: "reserve_mib", flag: "--fit-target", ph: free, unit: "MiB", hint: `For other programs. Empty: ${free} MiB.`}),

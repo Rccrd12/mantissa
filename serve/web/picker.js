@@ -154,16 +154,16 @@ const dropPick = (g) => { delete PICKS[g.key]; emit(); };
 
 // each part as it is shown, in GB with one decimal, and their sum: what is added up is what is read (23.2 + 3.5 + 3.3)
 const gb = (b) => Math.round((b || 0) / 1e8) / 10;
-const DRAFT_PART = {mtp: "mtp", dflash2: "dflash2", auto: "dflash2"};   // (Auto takes both; Qwen's MTP is in the model's files)
+const DRAFT_PART = {mtp: "mtp", dflash2: "dflash2", dflash: "dflash2", auto: "dflash2"};   // (Auto takes both; Qwen's MTP is in the model's files)
 export function weigh(it, draft, images) {
   const d = gb(it.parts[DRAFT_PART[draft]]), i = images ? gb(it.parts.images) : 0;
-  const parts = [{id: "model", label: "Model", gb: gb(it.parts.model)}, {id: "draft", label: DRAFT_PART[draft] === "dflash2" ? "DFlash 2" : "MTP", gb: d},
+  const parts = [{id: "model", label: "Model", gb: gb(it.parts.model)}, {id: "draft", label: draft === "auto" ? "DFlash 2" : draftName(draft), gb: d},
                  {id: "images", label: "Images", gb: i}].filter((p) => p.gb > 0);
   return {parts, total: Math.round(parts.reduce((a, p) => a + p.gb, 0) * 10) / 10};
 }
 export const gbText = (n) => `${fmt(n, 1)} GB`;
 
-const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", mtp: "MTP", none: "Off"};
+const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", dflash: "DFlash", mtp: "MTP", none: "Off"};
 export const draftName = (d) => DRAFTS[d] || "None";
 // "Gyro-S · MTP · Images on": a model's setup in a line
 const setupLine = (p) => [p.it.name, p.onLlama && p.it.llama ? "llama.cpp" : null,
@@ -319,7 +319,7 @@ export const noDraft = (family, model) => (notYet(family).draft ? "Mantissa can'
 // (a model whose images the setup can add, set up without them: Qwen4, Qwen3.8, Inkling)
 const withImages = (family, model) => family === "ik2" || /^qwen(4|3\.8)-/.test(model);
 export const noImages = (family, model, textOnly) => (withImages(family, model) && !textOnly ? "Set up without images." : "This model reads text only.");
-const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
+const draftLine = (p, d) => (p.onLlama && d !== "none" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
 const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);
 
@@ -363,7 +363,7 @@ export function Picker({g}) {
         <section class="pick-sec"><h3 id=${id("d")}>Drafting</h3>
           ${p.drafts.length > 1 ? html`<${Radios} by=${id("d")} value=${p.draft} options=${p.drafts.map((d) => ({id: d}))} onChange=${(d) => setDraft(g, p, d)}
               row=${({id: d}) => html`<span class="pick-row__text"><b>${draftName(d)}</b><small>${draftLine(p, d)}</small></span>
-                ${p.onLlama && d === "none" ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
+                ${p.onLlama && d === p.drafts[0] ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
             : html`<p class="pick-none">${p.onLlama && it.llama && it.draft.length > 1 ? "No drafting for this model on llama.cpp." : noDraft(g.family, g.model)}</p>`}</section>
         <section class="pick-sec"><h3 id=${id("i")}>Images</h3>
           ${it.images ? html`<${Radios} by=${id("i")} value=${p.images ? "on" : "off"} options=${[{id: "on"}, {id: "off"}]} onChange=${(v) => setPick(g, {images: v === "on"})}

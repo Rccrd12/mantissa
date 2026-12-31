@@ -22,6 +22,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import hf_quant  # noqa: E402
+import llama_drafter  # noqa: E402
 import mantissa  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 import model_add as MA  # noqa: E402
@@ -338,6 +339,7 @@ class SetUpMoE(unittest.TestCase):
         self.body = header(meta, t)
 
     repo_files = ()
+    drafter = None                                     # (llama_drafter's answer: the one in the repository)
 
     def run_setup(self, v, **kw):
         got = {"offers": [], "tok": [], "more": []}
@@ -377,6 +379,7 @@ class SetUpMoE(unittest.TestCase):
                 patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.sh"), \
                 patch.object(mantissa, "engine_step"), patch.object(mantissa, "configs", return_value=[]), \
                 patch.dict(sys.modules, {"strata_tokenizer": st, "hf_quant": hf}), \
+                patch.multiple(llama_drafter, hf_quant=hf, in_repo=lambda *_: self.drafter, known=lambda *_: None), \
                 patch.object(mantissa, "step"), quiet():
             cfg = mantissa.set_up(a, {})
         return Path(cfg), json.loads(Path(cfg).read_text()), got
@@ -525,6 +528,37 @@ class SetUpMoE(unittest.TestCase):
         with patch.object(mantissa.MI, "whole_gguf", return_value=None):
             _, cfg, got = self.on_llama(verdict("llama", arch="llama", path=str(self.d / "m-Q4_K_M.gguf")))
         self.assertEqual((cfg["vision"], got["offers"]), ({"mmproj": str(self.d / "mmproj-m-f16.gguf")}, []))
+
+    def test_its_drafter_on_llama_cpp(self):
+        """Downloaded beside the model and on, unless --drafting off; a setup again keeps it, and Drafting as it was set."""
+        self.drafter = {"repo": "z/x-DFlash", "revision": "cafe", "path": "gguf/x-DFlash-Q4_K_M.gguf", "size": 9, "sha256": "ab" * 32}
+        v = verdict("llama", arch="llama")
+        path, cfg, got = self.on_llama(v)
+        f = self.d / "models" / "someone--Qwen3-30B-A3B-Instruct-2507-GGUF" / "drafter" / "x-DFlash-Q4_K_M.gguf"
+        self.assertEqual((cfg["drafter"], got["offers"][-1]), (str(f), (f.parent, [f.name], "z/x-DFlash", "cafe")))
+        self.assertNotIn("--spec-type", cfg["args"])
+        path.write_text(json.dumps({**cfg, "args": [*cfg["args"], "--spec-type", "none"]}))
+        self.drafter = None                                # (Hugging Face has it no more)
+        _, again, got = self.on_llama(v)
+        self.assertEqual((again["drafter"], again["args"][-2:], got["offers"]), (str(f), ["--spec-type", "none"], []))
+        self.assertNotIn("--spec-type", self.on_llama(v, drafting="on")[1]["args"])
+        path.unlink()
+        _, off, got = self.on_llama(v, drafting="off")
+        self.assertEqual((off.get("drafter"), off["args"][-2:], got["offers"]), (None, ["--spec-type", "none"], []))
+
+    def test_a_model_that_drafts_by_itself_downloads_no_drafter(self):
+        self.drafter = {"repo": "z/x", "revision": "cafe", "path": "x.gguf", "size": 9, "sha256": "ab" * 32}
+        with patch.object(mantissa.EC, "drafts_with", return_value="mtp"):
+            _, cfg, got = self.on_llama(verdict("llama", arch="llama"))
+        self.assertEqual((cfg.get("drafter"), len(got["offers"])), (None, 1))
+
+    def test_a_drafter_beside_a_file_on_this_pc(self):
+        for n in ("m-Q4_K_M.gguf", "m-dflash.gguf"):
+            (self.d / n).write_bytes(self.body)
+        with patch.object(mantissa.MI, "whole_gguf", return_value=None), \
+                patch.object(llama_drafter, "in_folder", lambda top, md, size: top / "m-dflash.gguf"):
+            _, cfg, got = self.on_llama(verdict("llama", arch="llama", path=str(self.d / "m-Q4_K_M.gguf")))
+        self.assertEqual((cfg["drafter"], got["offers"]), (str(self.d / "m-dflash.gguf"), []))
 
     def test_a_dense_model_on_llama_cpp(self):
         import llamacpp

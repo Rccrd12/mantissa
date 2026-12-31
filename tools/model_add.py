@@ -340,7 +340,7 @@ def beside_a_model(rel: str) -> bool:
     """Whether a file's name, or its folder's, says it goes with a model and is not one (hf_quant.quant_of's rule): an
     image encoder, a drafter, an importance matrix.  rel: its path in the folder looked in."""
     *folders, name = rel.replace("\\", "/").lower().split("/")
-    return "mmproj" in name or name.startswith(hf_quant.NOT_A_QUANT) or bool({"mtp", "dspark"} & set(folders))
+    return "mmproj" in name or name.startswith(hf_quant.NOT_A_QUANT) or bool({*hf_quant.DRAFTER_FOLDERS} & set(folders))
 
 
 def folder(p: Path) -> dict:

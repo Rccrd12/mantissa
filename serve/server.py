@@ -2902,11 +2902,15 @@ class Detokenizer:
         return delta
 
 
+SPEC_NAMES = {"draft-mtp": "MTP", "draft-dflash": "DFlash"}
+
+
 def speculation_modes(info: dict, lookup=None, args=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation and Settings' About: MTP (its INFO mtp=), DFlash 2
     and the prompt lookup (its INFO lookup=).  Empty: drafting is off.  `args`, the engine's command: the Qwen engine
     loads its MTP block whatever Drafting says (INFO mtp=1), so the command says which drafter drafts - DFlash 2 in its
-    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off)."""
+    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off).  llama.cpp's
+    is its --spec-type."""
     def on(v):
         try:
             return float(v) > 0
@@ -2919,6 +2923,8 @@ def speculation_modes(info: dict, lookup=None, args=None) -> list:
         modes += ["MTP", "DFlash 2"] if "--draft-switch" in args and on(info.get("mtp")) else ["DFlash 2"]
     elif flag("--mtp-max-t") == "1":
         pass
+    elif flag("--spec-type"):
+        modes += [SPEC_NAMES.get(t, t) for t in flag("--spec-type").split(",") if t != "none"]
     elif on(info.get("mtp")):
         modes.append("MTP")
     lk = lookup if lookup is not None else info.get("lookup")

@@ -751,6 +751,13 @@ def is_wsl() -> bool:
 ONE_NAME_FAMILIES = ("qwen", "gemma4", "ik2")   # (their quants share a model_name; any other model's says its quant)
 
 
+def _llama_drafts(cfg: dict) -> bool:
+    """Whether llama.cpp can draft with this model, Drafting on or off."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import engine_choice as EC
+    return EC.drafts_with(cfg) is not None
+
+
 def hardware_key(cfg: dict) -> str:
     """What a calibration is valid for: this GPU, CPU and RAM, and the model with its quant, context and images setting
     (the context's KV cache and the image encoder take VRAM from the expert cache).  The quant because what is fastest
@@ -767,7 +774,8 @@ def hardware_key(cfg: dict) -> str:
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a or
                      (cfg.get("vision") and inst.get("family") == "llama") else "text",
                      *([str(quant)] if quant else []),
-                     *(["llama.cpp"] if inst.get("own_family") else [])])   # (in place of its own engine: engine_choice)
+                     *(["llama.cpp"] if inst.get("own_family") else []),    # (in place of its own engine: engine_choice)
+                     *(["drafter"] if inst.get("family") == "llama" and _llama_drafts(cfg) else [])])
 
 
 def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default", drafters: bool = False) -> bool:
