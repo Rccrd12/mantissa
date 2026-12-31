@@ -116,6 +116,22 @@ int main() {
         check(bad == k[5] && in.wait(bad, 1, 0, DN, turn) == nullptr && in.wait(bad, 0, 0, UP, turn) != nullptr, "nullptr past the file's end");
         check(in.place(14, up(14), {0, 0, UP + DN}) == -1, "none for an expert too large");
     }
+    // a matrix a read, and the file opened again once what was on its way has arrived
+    {
+        Incoming in;
+        check(in.open({name}, 4, UP + DN, UP + DN), "open for whole matrices");
+        bool same = true;
+        for (int x : {0, 1, N - 1, 7, 8}) {
+            if (x == 7) check(in.again({name}), "open again");
+            const int k = in.place(x, up(x), dn(x));
+            same &= k >= 0 && in.pieces(k) == 2;
+            if (k < 0) return 1;
+            const uint8_t *u = in.wait(k, 0, 0, UP, turn), *d = in.wait(k, 1, 0, DN, turn);
+            same &= u && d && std::memcmp(u, all.data() + up(x).at, UP) == 0 && std::memcmp(d, all.data() + dn(x).at, DN) == 0;
+        }
+        check(same, "whole matrices, before and after");
+        check(!in.again({name + ".none"}), "not again without the file");
+    }
     {
         Incoming in;
         check(!in.open({name + ".none"}, 4, UP + DN) && !in.on(), "no file, nothing on");

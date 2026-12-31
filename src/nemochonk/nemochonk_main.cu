@@ -1093,8 +1093,7 @@ struct Engine : RowBufs {
     // a batch's experts of its own layer, asked of the file by the generated token's threads (gen_prefetch) now that
     // the picks are known: where the layer was not read ahead whole
     void prefetch_picks(const Layer& l, int li, const std::vector<char>& want) {
-        if (unmapped) return;
-        if (!pf_whole.empty() && pf_whole[li]) return;
+        if (!l.host_up || (!pf_whole.empty() && pf_whole[li])) return;
         std::vector<strata::moe::ByteRange> r;
         strata::moe::expert_ranges(l.host_up, l.up_bytes, want, r);
         strata::moe::expert_ranges(l.host_dn, l.dn_bytes, want, r);
@@ -3998,6 +3997,7 @@ struct Engine : RowBufs {
     // whether nothing would miss the mapping: each expert's two matrices are in one file, none of them in the MTP head's,
     // which stays mapped
     bool can_unmap() const {
+        if (!env_on("NEMO_ADMIT_ASYNC", true)) return false;   // (copy_in reads the mapping)
         for (int i = 0; i < n_layer; ++i)
             if (L[i].host_up && L[i].exp_file < 0) return false;
         std::error_code err;
