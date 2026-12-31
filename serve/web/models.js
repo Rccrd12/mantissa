@@ -1197,12 +1197,13 @@ function watchPull() {
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
         const fromMatch = MS.from && MS.from.v && MS.from.v.source === out.pull.model;
         const c = MS.cat.models.find((x) => x.id === out.pull.model);
+        const its = !fromMatch && ((MS.data && MS.data.models) || []).find((x) => x.key === out.pull.model);   // (a drafter added to it)
         const added = fromMatch ? MS.from.v.name : c ? c.name.includes(c.quant) ? c.name : `${c.name} ${c.quant}` : out.pull.model;
         if (fromMatch) {
           MS.from = null;
           MS.add = false;
         }
-        toast("success", "Download finished", `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
+        toast("success", "Download finished", its ? `${its.shown || its.model} can draft with its MTP now.` : `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
         await loadModels();
         loadCatalog();
         return;
@@ -1283,9 +1284,11 @@ async function browseFrom() {
   emit();
 }
 
-async function addFrom(v) {
+const addFrom = (v) => addSource({source: v.source});
+export const addDrafter = (source) => addSource({source, options: {draft: "mtp"}});   // (to a model set up without one)
+async function addSource(body) {
   try {
-    const out = await api("api/models/add", {method: "POST", body: {source: v.source}});
+    const out = await api("api/models/add", {method: "POST", body});
     MS.cat = MS.cat || {models: []};
     MS.cat.pull = out.pull;
   } catch (e) {
@@ -1488,7 +1491,7 @@ const columns = () => ["Quant", "Draft", "Images", "Context", "Size", ...((MS.da
 function ModelGroup({g, open}) {
   const m = g.head, r = MS.restart, P = MS.cat && MS.cat.pull;
   // (closed, a download of one of its quants still shows, on its line)
-  const dl = !open && pulling(P) && g.items.some((x) => x.c && x.c.id === P.model) ? html`<span class="pill pill--info" role="status">
+  const dl = !open && pulling(P) && g.items.some((x) => (x.c ? x.c.id : x.add) === P.model) ? html`<span class="pill pill--info" role="status">
       <i class="status__dot is-pulse"></i>Downloading${pullPct(P) != null ? ` ${Math.round(pullPct(P))}%` : "…"}</span>` : null;
   const cell = (k, v, title) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title}><i class="mdl-k">${k} </i>${v}</span>`;
   if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;

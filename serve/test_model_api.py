@@ -450,6 +450,33 @@ class AddModel(Pull):
         p.proc.wait(10)
         self.assertEqual(p.expected, 0)
 
+    def test_the_drafter_that_comes_with_a_model_counts_in_its_download(self):
+        for options, gb in ((None, 5), ({"draft": "none"}, 3)):
+            self.look(dict(self.V, drafter_gb=2.0))
+            self.hook()
+            s, _ = self.req("POST", "/api/models/add", {"source": self.V["source"], "options": options})
+            self.assertEqual(s, 202)
+            p = self.svc.pull_slot().current
+            p.proc.wait(10)
+            self.assertEqual(p.expected, gb * 10 ** 9)
+
+    def test_a_drafter_added_to_a_model_set_up_without_one(self):
+        """Its MTP layer is a file of its own: the setup is asked for it, and the download is that file alone."""
+        self.look()
+        self.hook()
+        slot, got = self.svc.pull_slot(), []
+        add = slot.add
+        slot.add = lambda *a, **k: got.append((a[0], k)) or add(*a[:3])
+        cfg = json.loads(self.other.read_text())
+        cfg["installer"] = {**(cfg.get("installer") or {}), "quant": "x"}
+        self.other.write_text(json.dumps(cfg))
+        with mock.patch.object(models, "mtp_to_get", lambda c: {"gb": 2.0, "here": False}), \
+                mock.patch("mantissa_quants.config_key", lambda c: self.V["source"]):
+            s, _ = self.req("POST", "/api/models/add", {"source": self.V["source"], "options": {"draft": "mtp"}})
+        self.assertEqual(s, 202)
+        slot.current.proc.wait(10)
+        self.assertEqual((got, slot.current.expected), ([(self.V["source"], {"drafter": True})], 2 * 10 ** 9))
+
     def test_what_will_not_run_is_refused_saying_why(self):
         self.look(dict(self.V, ok=False, family=None, problems=["no Mantissa engine runs the architecture llama"]))
         s, b = self.req("POST", "/api/models/add", {"source": "x/y:Q"})
@@ -553,6 +580,8 @@ class AddModel(Pull):
         self.assertEqual(cmd[2:], ["--setup", "--add-model", "o/n:Q4_K_M", "--download-model", "--yes", "--plain",
                                    "--no-start", "--models-dir", "/m"])
         self.assertIn("--keep-config", model_pull.add_command("o/n:Q", None, keep_config=True))
+        self.assertNotIn("--drafting", cmd)
+        self.assertEqual(model_pull.add_command("o/n:Q", None, drafter=True)[-2:], ["--drafting", "on"])
 
 
 class OtherQuantsTest(unittest.TestCase):

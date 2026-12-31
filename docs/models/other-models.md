@@ -82,7 +82,7 @@ A 26B or 30B mixture of experts in 4 bits has 15–20 GB of experts, more than a
 * **The CPU computes the experts the card doesn't hold**, from RAM, while the GPU runs the rest of the layer; the Qwen4 engine also copies a share of them over PCIe.
 * **Prompts are read in big passes**, up to 4,096 tokens at a time on the MoE engine, so each layer's experts are copied to the card once for the whole pass, and the next layer's while this one runs. Experts go to the GPU 16 a launch, grouped by how many tokens picked them.
 * **The attention reads the conversation once.** Reading a prompt or writing, the heads and tokens that share keys and values go through them together on tensor cores, so an answer slows down little after a long prompt.
-* **Drafting.** A drafter guesses the next tokens and the model checks them all in one step, so the answer is the model's own. On the MoE engine every model drafts from the conversation when it repeats something written before. A model whose GGUF carries its own MTP block drafts with that too, unless Drafting is off on the Models page: on 8 GB GLM-4.7-Flash writes 13 to 20% faster with it.
+* **Drafting.** A drafter guesses the next tokens and the model checks them all in one step, so the answer is the model's own. On the MoE engine every model drafts from the conversation when it repeats something written before. A model whose GGUF carries its own MTP block drafts with that too, unless Drafting is off on the Models page: on 8 GB GLM-4.7-Flash writes 13 to 20% faster with it. Its published GGUFs leave the block out, so Mantissa downloads it with the model, 2 GB.
 
 ## Qwen3.8-Flash-Next, larger than the RAM
 

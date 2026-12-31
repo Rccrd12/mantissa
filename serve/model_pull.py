@@ -377,15 +377,19 @@ def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False, op
     return cmd
 
 
-def add_command(source: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None) -> list:
+def add_command(source: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None,
+                drafter: bool = False) -> list:
     """The setup run that adds a model by its address (Add a model: mantissa.py --add-model, tools/model_add.py) - a
     repository's file, ORG/NAME:QUANT, or a GGUF on this PC - the way this install was set up (its models folder).
-    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's).  options: picked()'s."""
+    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's).  options: picked()'s;
+    drafter: with the MTP layer its GGUF leaves out (tools/moe_mtp.py)."""
     inst, o = (cfg or {}).get("installer") or {}, options or picked(None)
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--add-model", source, "--download-model", "--yes",
            "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
     if o["draft"] == "none" and not keep_config:
         cmd += ["--drafting", "off"]
+    elif drafter:
+        cmd += ["--drafting", "on"]
     if not o["images"]:
         cmd += ["--no-vision"]
     if inst.get("models_dir"):
@@ -562,7 +566,8 @@ class Puller:
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
             keep = family == "qwen" and any(models.family(models.read(p)) == "qwen"
                                             for p in models.config_paths(self.root))
-            cmd = (self.add or add_command)(source, cfg, keep, options)
+            more = {"drafter": True} if family == "moe" and options["draft"] == "mtp" else {}
+            cmd = (self.add or add_command)(source, cfg, keep, options, **more)
             self.current = Pull(source, cmd, on_success=self._keep_order(),
                                 expected=int(float(size_gb or 0) * 1e9))
             return self.current

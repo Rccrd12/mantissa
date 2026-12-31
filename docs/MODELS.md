@@ -242,8 +242,9 @@ which engine runs it:
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it
 is); the tokenizer and the chat template are written from the GGUF (byte-level BPE with the pre-tokenizers of Qwen,
 Qwen2, GLM-4/5, DeepSeek-V3, Flint, o200k and Gemma's SentencePiece); the sampling is the one the GGUF names, else
-temperature 0.7, top-p 0.95. On the MoE engine such a model runs text only and without a drafter. Mantissa has not measured it: the
-setup, the card and the Models page say so. Its engine settings are the MoE engine's
+temperature 0.7, top-p 0.95. On the MoE engine such a model runs text only, and drafts with its MTP
+layer where the GGUF has one; GLM-4.7-Flash's, which its published quants leave out, downloads with the model (2 GB, `--drafting
+off`: not). Mantissa has not measured the model: the setup, the card and the Models page say so. Its engine settings are the MoE engine's
 ([SETTINGS.md](SETTINGS.md)); the PC tuning does not cover it yet.
 
 ### Models on llama.cpp

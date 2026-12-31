@@ -302,6 +302,32 @@ def own_mtp(cfg: dict) -> bool | None:
     return v != "0"
 
 
+_layers: dict = {}
+
+
+def mtp_to_get(cfg: dict) -> dict | None:
+    """The MTP layer a model on the MoE engine can still be given, where its GGUF has none (tools/moe_mtp.py): {"gb",
+    "here" (its file is beside the model: nothing to download)}, or None."""
+    gguf = flag(cfg.get("args") or [], "--model")
+    if family(cfg) != "moe" or not gguf or own_mtp(cfg) is not None:
+        return None
+    try:
+        st = Path(gguf).stat()
+        key = (gguf, st.st_size, st.st_mtime_ns)
+        if key not in _layers:
+            import moe_mtp
+            _layers[key] = moe_mtp.look(Path(gguf))
+        m = _layers[key]
+        if m is None:
+            return None
+        import moe_mtp
+        f, there = moe_mtp.beside(m, Path(gguf).parent, model_folder(cfg) or Path(gguf).parent), moe_mtp.published(m)
+        gb = f.stat().st_size / 1e9 if f else there["download_gb"] if there else None
+        return None if gb is None else {"gb": gb, "here": f is not None}
+    except Exception:  # noqa: BLE001 - a nicety: the model is shown without a drafter
+        return None
+
+
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "llama":
         images = bool(cfg.get("vision") or cfg.get("vision_off"))
@@ -780,6 +806,7 @@ def describe(path: Path, running: str | None) -> dict:
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
             "size": folder_size(cfg), "parts": parts(cfg), "weights": weights_id(cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            "mtp": mtp_to_get(cfg) if why is None and inst.get("written") else None,
             "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if engine(cfg) == "qwen" else CONTEXTS,
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
@@ -984,12 +1011,16 @@ def _within(p: Path, d: Path) -> bool:
 
 
 def drafter_of(cfg: dict) -> Path | None:
-    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp
-    (or their "mtp_off", while Drafting is off).  Qwen's --mtp is a folder of its pack: not this."""
+    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp,
+    another model's --mtp-nextn (or their "mtp_off" and "mtp_nextn_off", while Drafting is off).  Qwen's --mtp is a folder
+    of its pack: not this."""
     args = cfg.get("args") or []
     p = flag(args, "--draft")
     if not p and not flag(args, "--pack"):
         p = flag(args, "--mtp") or cfg.get("mtp_off")
+        if not p:
+            own = flag(args, "--mtp-nextn")
+            p = own if own not in (None, "0", "1") else cfg.get("mtp_nextn_off")
     return Path(p) if isinstance(p, str) and p else None
 
 
