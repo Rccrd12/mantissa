@@ -91,7 +91,7 @@ static Vec<float> product(const Rounded& x, const Vec<uint8_t>& w, int K, int N)
     Vec<float> y((size_t) NC * N, 1e30f);
     g_lo = w.data();
     g_hi = w.data() + w.size();
-    launch((N + R * W - 1) / (R * W), 1, W * 32, [&] { k_trunk<F, NC, R, W, U>(TrunkX{x.q.data(), x.s.data(), K}, w.data(), N, y.data()); });
+    launch((N + R * W - 1) / (R * W), 1, W * 32, [&] { k_trunk<F, NC, R, W, U>(TrunkX{x.q.data(), x.s.data(), K, 1}, w.data(), N, y.data()); });
     return y;
 }
 template <class F, int NC> static Vec<float> product(const Rounded& x, const Vec<uint8_t>& w, int K, int N) {
@@ -240,7 +240,7 @@ template <int NC> static void test_many() {
     const auto r = rounded(rnd((size_t) NC * K));
     g_lo = all.data();
     g_hi = all.data() + all.size();
-    launch(end, 1, MANY_W * 32, [&] { k_trunk_many<NC>(TrunkX{r.q.data(), r.s.data(), K}, g); });
+    launch(end, 1, MANY_W * 32, [&] { k_trunk_many<NC>(TrunkX{r.q.data(), r.s.data(), K, 1}, g); });
     CHECK(same(y[0], product<TrunkQ45<false>, NC>(r, w[0], K, N[0]), y[0].size()));
     CHECK(same(y[1], product<TrunkQ45<true>, NC>(r, w[1], K, N[1]), y[1].size()));
     CHECK(same(y[2], product<TrunkQ6, NC>(r, w[2], K, N[2]), y[2].size()));
@@ -269,7 +269,7 @@ template <class F, int NC> static void test_head(int want) {
     const Vec<float> all = product<typename F::T, NC>(r, Q6 ? laid : w, K, N);
     Vec<float> rough((size_t) NC * N, 1e30f);
     Vec<uint32_t> count(HEAD_COUNTS);
-    const TrunkX x{r.q.data(), r.s.data(), K};
+    const TrunkX x{r.q.data(), r.s.data(), K, 1};
     CHECK(sizeof cpu_shared >= head_shared(NC, K));
     g_lo = tiles.data();
     g_hi = tiles.data() + tiles.size();
@@ -320,7 +320,7 @@ static std::vector<Vec<float>> iq_products(const Rounded& x, const Vec<uint8_t>&
     g_lo = w.data();
     g_hi = w.data() + w.size();
     CHECK(sizeof cpu_shared >= F::TAB * 4 + shared_x_bytes(M, K));
-    launch(blocks, 1, W * 32, [&] { k_trunk_iq<F, KC, NC, R, W, P, 1>(TrunkX{x.q.data(), x.s.data(), K}, g_tables.data() + F::T0, M, g); });
+    launch(blocks, 1, W * 32, [&] { k_trunk_iq<F, KC, NC, R, W, P, 1>(TrunkX{x.q.data(), x.s.data(), K, 1}, g_tables.data() + F::T0, M, g); });
     return y;
 }
 template <int TYPE, int KC> static void test_iq(const Format& f, int K) {

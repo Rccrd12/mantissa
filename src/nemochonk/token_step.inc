@@ -190,7 +190,7 @@
         tok.pm = dalloc(T * 16 * nemo::TOK_SPLITS * 2);
         tok.where.assign(nm * n_expert, -1);
         tok.asked.assign(nm * n_expert, 0);
-        tok.together = env_int("NEMO_TOGETHER", 7, 0, 7);
+        tok.together = env_int("NEMO_TOGETHER", 7, 0, 15);
         CK(cudaEventCreateWithFlags(&tok.half, cudaEventDisableTiming));
         tok.guess = env_on("NEMO_STEP_GUESS", experts > g4cpu::ram_bytes() / 10 * 6);
         tok.on = true;
@@ -249,7 +249,7 @@
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true));
+        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true), env_int("NEMO_TOGETHER", 7, 0, 15) & 8);
         CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
         CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;

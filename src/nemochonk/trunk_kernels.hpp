@@ -24,7 +24,7 @@ struct TrunkMat {
 bool trunk_supported(int type, int n_in, int n_out);
 /// Once, before the first call and outside a graph's capture: programmatic dependent launch on or off (it needs compute
 /// capability 9.0: the RTX 50 series), and the tables of IQ1_S to IQ3_S in the card's memory (74 KB).
-void trunk_init(bool pdl);
+void trunk_init(bool pdl, bool early = false);
 /// Multiprocessors the launches from here on leave to a kernel that runs beside them (0: none).
 void trunk_spare(int n);
 int trunk_spared();
