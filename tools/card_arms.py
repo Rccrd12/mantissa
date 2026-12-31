@@ -11,10 +11,12 @@ four questions greedy, then reads a long prompt and goes on from it.  An arm who
 log's last lines, and the others go on.
 
 The answers: where the engine scores a text (its PPL command: mantissa-nemochonk, mantissa-gemma4) each run scores
-serve/arch_check.txt as the answer to a question (a model trained only on chats, Gemma 4, scores a plain text at random),
-and a perplexity more than 2% from the first arm's, outside what its own runs give, says the setting is broken on this
-card.  For every engine: how many tokens an arm writes before it leaves the first arm's answer, beside how far the first arm's own
-runs agree (with a drafter two runs of one engine can differ too).  The answers are kept in answers.md, to be read.
+serve/arch_check.txt, on mantissa-gemma4 as the answer to a question (a model trained only on chats, Gemma 4, scores a
+plain text at random; Mistral 5 Nano, which starts every answer thinking, scores this one at random there), and a
+perplexity more than 2% from the first arm's, outside what its own runs give, says the setting is broken on this card.
+For every engine: how many tokens an arm writes before it leaves the first arm's answer, beside how far the first
+arm's own runs agree (with a drafter two runs of one engine can differ too). The answers are kept in answers.md, to be
+read.
 
 --llama LLAMA_SERVER adds llama.cpp on the same file, with its own cache of experts in VRAM sized by itself: a
 reference, once, after the rounds.
@@ -182,7 +184,7 @@ def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int
             ids = doc[turn * 97:turn * 97 + long_n]
             _, f = e.gen(ids, 64)
             out.update(read_tok_s=tok_s(len(ids), f[3]), after_tok_s=tok_s(int(f[1]), f[4]))
-        before = ask(PPL_ASK)
+        before = ask(PPL_ASK) if "engine_kind=gemma4" in e.info else []
         out["ppl"] = e.ppl(len(before) + PPL_SKIP, before + tok.encode(text))
     except (RuntimeError, OSError, ValueError, IndexError) as x:
         out["error"] = str(x)
