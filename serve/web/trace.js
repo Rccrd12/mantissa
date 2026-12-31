@@ -486,8 +486,8 @@ export function paintTrace(el, m, o, ph) {
   if (!state) return state;
 
   if (state === "wait") {
-    const r = o.reading, l = o.loading, title = l ? "Loading the model" : "Reading the prompt";
-    const nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+    const r = o.reading, l = o.loading, title = l ? l.title || "Loading the model" : "Reading the prompt";
+    const nums = l && l.nums != null ? l.nums : l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
       : r && r.tokens ? `${fmt(r.tokens)} tokens${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
     // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the light over them
     //  started again each time)

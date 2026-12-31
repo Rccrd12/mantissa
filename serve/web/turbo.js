@@ -5,7 +5,7 @@
 // the engine's is in the run config (serve/models.py).
 import {html} from "./preact.js";
 import {api, esc, store} from "./lib.js";
-import {S, THINKING, P, confirmDialog, emit, loadPrefs, prefsKey, toast} from "./state.js";
+import {S, THINKING, P, confirmDialog, emit, loadPrefs, prefsKey, reloadHere, toast} from "./state.js";
 import {loadTime} from "./server.js";
 import {turboEnter, turboLeave} from "./turbo-core.js";
 
@@ -62,7 +62,7 @@ async function followRestart(on) {
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {
       toast("success", on ? "Turbo is on" : "Turbo is off", "Reloading the page…", 3000);
-      setTimeout(() => location.reload(), 900);
+      setTimeout(reloadHere, 900);
       return;
     }
   }

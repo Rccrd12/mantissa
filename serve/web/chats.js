@@ -4,13 +4,13 @@
 import {CARDS_NOTE} from "./cards-note.js";
 import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
-import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, esc, fmt, headers, here, store, uid} from "./lib.js";
 import {P, PENALTIES, S, THINKING, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
+import {cjkCounts, mcpOn, tuningNow, webOn, zimOn} from "./server.js";
 import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
-import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
+import {onPulled, pull, syncChat, syncDelete, syncFolders, syncOn} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -190,18 +190,28 @@ async function unsave(c, files = true) {
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
 }
 const forgetFiles = (c) => api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});
+const leaving = new Set();           // deleted, their Undo still up: Clear takes them too
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (!await confirmDialog("Delete this chat?", `<p>“${esc(chatTitle(c))}” and its files on ${here("this machine", "your PC")} are deleted.</p>`, "Delete", true)) return;
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }   // (its turn came meanwhile)
+  unwait(c);
   await unsave(c, false);
-  if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
+  const open = S.current === c;
+  if (open) openChat(newChatObj());                // (the home, a new chat: not another chat)
   // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
-  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) { forgetFiles(c); dropDraft(c); } }, 6100);   // (back by Undo, or by a sync)
+  leaving.add(c.id);
+  setTimeout(() => {
+    leaving.delete(c.id);
+    if (!S.chats.some((x) => x.id === c.id)) { forgetFiles(c); dropDraft(c); }   // (back by Undo, or by a sync)
+  }, 6100);
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
     S.chats.push(c);
     S.chats.sort((a, b) => b.updated - a.updated);
     persist(c, true);                             // (force: the PC has it deleted, at an earlier time)
+    if (open && !S.current.messages.length) openChat(c);
     emit();
   }});
 }
@@ -209,15 +219,13 @@ export async function deleteChat(c) {
 // disk (strata_private).  Leaving it deletes it: another chat, a new one, a reload.  Turned off, it is saved like any
 // other.  Only a new chat can become one: a chat already started stays saved.
 export async function setIncognito(c = S.current, on = !c.incognito) {
-  if (on) {
+  if (on) {                                       // (said over the box: chat-view.js)
     if (c.messages.length) return;
     dropDraft(c);                                 // (what is typed stays in the box, no longer on the disk)
     c.incognito = true;
-    toast("info", "Incognito chat", "It's deleted when you leave it.");
   } else {
     delete c.incognito;
     if (c.messages.length) { saveChat(c); store.set("current-chat", c.id); toast("success", "Chat saved"); }
-    else toast("info", "Incognito off");
   }
   emit();
 }
@@ -225,6 +233,7 @@ export async function setIncognito(c = S.current, on = !c.incognito) {
 function leaveIncognito(c) {
   if (!c || !c.incognito) return;
   if (S.busy && S.busy.chat === c) stopAnswer();
+  unwait(c);
   c.messages = [];
 }
 export async function renameChat(c) {
@@ -254,7 +263,7 @@ export function pinChat(c, on) {
 
 // ------------------------------------------------------------------ folders ({id, name}, in this browser)
 export async function newFolder(c = null) {
-  const name = await promptDialog({title: "New folder", label: "Name", placeholder: "e.g. Mantissa engine", okLabel: "Create"});
+  const name = await promptDialog({title: "New folder", label: "Name", placeholder: "Work", okLabel: "Create"});
   if (name == null || !name.trim()) return null;
   const f = {id: uid(), name: name.trim().slice(0, 60)};
   S.folders = [...S.folders, f];
@@ -417,13 +426,13 @@ const mailKey = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUI
 export const queueOf = (c = S.current) => (c && S.queue[c.id]) || [];
 const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else delete S.queue[c.id]; emit(); };
 // the text in the box, queued for the answer being written in the open chat
-export async function enqueue() {
-  const c = S.current, b = S.busy, text = S.draft.trim();
-  if (!b || b.chat !== c || !text || S.attachments.length) return;
-  const pasted = pastedIn(text, S.pasted), item = {id: uid(), text, midTurn: !!b.mail, ...(pasted.length ? {pasted} : {})};
+// (own: a reply's text, reply.js; the box stays as it is)
+export async function enqueue(own = null) {
+  const c = S.current, b = S.busy, text = own || S.draft.trim();
+  if (!b || b.chat !== c || !text || (!own && S.attachments.length)) return;
+  const pasted = own ? [] : pastedIn(text, S.pasted), item = {id: uid(), text, midTurn: !!b.mail, ...(own ? {reply: true} : {}), ...(pasted.length ? {pasted} : {})};
   setQueue(c, [...queueOf(c), item]);
-  S.draft = "";
-  S.pasted = [];
+  if (!own) { S.draft = ""; S.pasted = []; }
   emit();
   updateCtxMeter();
   focusInput();
@@ -470,9 +479,21 @@ function afterAnswer(c) {
 // the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
 function sendQueued(c) {
   const list = queueOf(c);
-  if (!list.length || c !== S.current) return;
+  if (!list.length) return;
   setQueue(c, []);
   const text = list.map((x) => x.text).join("\n\n");
+  if (c !== S.current) {                           // (another chat opened meanwhile: it goes there all the same)
+    const pasted = list.flatMap((x) => x.pasted || []);
+    c.messages.push({id: uid(), role: "user", text, images: [], files: [], time: Date.now(), ...(pasted.length ? {pasted} : {})});
+    saveChat(c);
+    S.waits = [c, ...S.waits];
+    return;
+  }
+  // (a reply never was in the box: it goes, and what is in the box stays there)
+  if (list.every((x) => x.reply)) {
+    setTimeout(() => { if (!sendReply(text)) { S.draft = [text, S.draft.trim()].filter(Boolean).join("\n"); emit(); } }, 0);
+    return;
+  }
   S.pasted = [...(S.pasted || []), ...list.flatMap((x) => x.pasted || [])];
   if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
   S.draft = text;
@@ -527,8 +548,8 @@ function transcript(c, upto) {
 }
 const historyChars = (c, compact = c.compact) => JSON.stringify(apiMessages({...c, compact}, c.messages, true)).length;
 // how full the context was after the chat's last answer (%), when that answer came after the last summary - else null
-function lastAnswerPct(c) {
-  const max = S.health.max_context, ms = c.messages, i = ms.length - 1, m = ms[i];
+function lastAnswerPct(c, n = c.messages.length) {
+  const max = S.health.max_context, ms = c.messages, i = n - 1, m = ms[i];
   if (!max || !m || m.role !== "assistant" || !m.usage || m.usage.prompt == null) return null;
   if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
   return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
@@ -609,6 +630,7 @@ export async function compactChat(c = S.current, auto = null, ended = false) {
   if (c === S.current) updateCtxMeter();
   // (a question sent while it compacted after an answer: now it goes; after Stop it stays in the box)
   if (then && done && c === S.current && auto != null) setTimeout(send, 0);
+  setTimeout(nextWaiting, 0);
   return done;
 }
 export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
@@ -824,6 +846,14 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
   document.addEventListener("visibilitychange", go);
 });
 const setHint = (t) => { S.hint = t || ""; emit(); };
+// a wait Stop ends
+const pause = (ms, signal) => new Promise((ok, no) => {
+  const stop = () => { clearTimeout(tm); no(new DOMException("stopped", "AbortError")); };
+  const tm = setTimeout(() => { signal.removeEventListener("abort", stop); ok(); }, ms);
+  if (signal.aborted) stop(); else signal.addEventListener("abort", stop, {once: true});
+});
+// whether a 503 is Tune for this PC's (serve/server.py)
+const tuningSaid = async (r) => { try { return (await r.clone().json()).error.code === "tuning"; } catch (e) { return false; } };
 
 const STALL_MS = 45000;
 // This page's own id (kept through a reload of this tab, not shared with another tab or device): an answer remembers
@@ -841,9 +871,9 @@ const ADOPT_MS = 8000;
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob).
 // watch: the answer of another page or device, shown here as it is written (Same chats everywhere): this page reads
 // the same stream, Stop stops it, but its own page saves it, names the chat and goes on from it.
-// versions: the answers it takes the place of (again, below).
-export async function answer(resumeJob = null, watch = false, versions = null) {
-  const chat = S.current, messages = chat.messages;
+// versions: the answers it takes the place of (again, below).  chat: the open one, or one whose turn has come (nextWaiting).
+export async function answer(resumeJob = null, watch = false, versions = null, chat = S.current) {
+  const messages = chat.messages;
   let m;
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
@@ -868,7 +898,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   const controller = new AbortController();
   S.busy = {controller, msg: m, chat, job: resumeJob || undefined, watch};
   emit();
-  scrollDown(true);
+  if (chat === S.current) scrollDown(true);
   const save = watch ? () => {} : saveChat;        // (followed: the page that asked saves it)
 
   let body = null;
@@ -904,6 +934,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
+    body.strata_of_chat = chat.id;                 // (what it keeps goes when the chat is deleted)
     if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
@@ -949,7 +980,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
     save(chat);
     emit();
-    scrollDown();
+    if (chat === S.current) scrollDown();
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -1062,8 +1093,14 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     if (resumeJob) {
       await follow(new Error("The rest of this answer is gone."));
     } else {
-      const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                     signal: controller.signal});
+      let r;
+      for (;;) {                                   // (Tune for this PC has the model: the question waits for its end)
+        while (tuningNow()) await pause(500, controller.signal);
+        r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
+                                                signal: controller.signal});
+        if (r.status !== 503 || !(await tuningSaid(r))) break;
+        await pause(1500, controller.signal);      // (it began, or was still on, since the last metrics)
+      }
       if (!r.ok) throw await failed(r);
       try {
         await consume(r);
@@ -1128,6 +1165,41 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   else if (!watch) afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
   if (!m.error && !m.stopped && !keep && !watch) nameByModel(chat);
+  setTimeout(nextWaiting, 0);                      // (after its own queue: sendQueued)
+}
+
+// ------------------------------------------------------------------ a question sent while another chat answers
+// It is in its chat at once and waits there (S.waits); when the answer being written ends, the one that waited longest
+// goes, its chat open or not.  A reload drops the wait: the question stays, with Answer under it (chat-view.js).
+export const waiting = (c = S.current) => S.waits.includes(c);
+const elsewhere = (c) => !!((S.busy && S.busy.chat !== c) || (S.compacting && S.compacting.chat !== c));
+const unwait = (c) => { S.waits = S.waits.filter((x) => x !== c); };
+async function nextWaiting() {
+  if (S.busy || S.compacting || S.reload || S.restart || !S.waits.length) return;
+  const [c] = S.waits, last = c.messages[c.messages.length - 1];
+  unwait(c);
+  if (!last || last.role !== "user") { nextWaiting(); return; }
+  const pct = P.auto_compact !== false ? lastAnswerPct(c, c.messages.length - 1) : null;   // (nearly full: compacted first, as in send)
+  if (pct != null && pct >= AUTO_COMPACT_PCT) { await compactChat(c, pct); if (S.busy) { S.waits.unshift(c); emit(); return; } }
+  answer(null, false, null, c);
+}
+// the question that waits taken back into the box (Stop, Esc, its Edit)
+export function takeBack(c = S.current) {
+  if (!waiting(c)) return;
+  unwait(c);
+  const q = c.messages.pop();
+  if (c.messages.length) saveChat(c); else { c.title = ""; unsave(c, false); }   // (its only message: a new chat again)
+  S.draft = [q.text, S.draft.trim()].filter(Boolean).join("\n");
+  S.pasted = [...(q.pasted || []), ...(S.pasted || [])];
+  S.attachments = [...(q.images || []), ...(q.files || []).map((f) => ({...f, kind: "file"})), ...S.attachments];
+  emit();
+  updateCtxMeter();
+  focusInput();
+}
+// the last question has no answer (deleted, or its page reloaded while it waited): asked again
+export function answerLast(c = S.current) {
+  if (elsewhere(c)) { if (!waiting(c)) S.waits = [...S.waits, c]; emit(); return; }
+  regenerate();
 }
 
 // ------------------------------------------------------------------ the chat's name
@@ -1176,10 +1248,23 @@ export async function send(own = null) {
     return;
   }
   const blank = () => !own && !S.draft.trim() && !S.attachments.length;
-  if (blank() || S.busy || S.compacting) return;
-  const c = S.current;
+  const c = S.current, turn = elsewhere(c);        // (another chat answers: this question goes after it)
+  if (blank() || ((S.busy || S.compacting) && !turn)) return;
+  if (waiting(c) && S.editIndex == null) {           // (more, while the first waits: one question)
+    const q = c.messages[c.messages.length - 1];
+    q.text = [q.text, own ? own.text : S.draft.trim()].filter(Boolean).join("\n\n");
+    if (own) { saveChat(c); return; }
+    const pasted = pastedIn(S.draft, S.pasted), files = S.attachments;
+    q.images = [...(q.images || []), ...files.filter((a) => a.kind !== "file")];
+    q.files = [...(q.files || []), ...files.filter((a) => a.kind === "file")];
+    if (pasted.length) q.pasted = [...(q.pasted || []), ...pasted];
+    S.draft = ""; S.attachments = []; S.pasted = [];
+    saveChat(c);
+    updateCtxMeter();
+    return;
+  }
   // nearly full: the chat is compacted first, the question waiting in the box
-  const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
+  const pct = P.auto_compact !== false && S.editIndex == null && !turn ? lastAnswerPct(c) : null;
   if (pct != null && pct >= AUTO_COMPACT_PCT) {
     await compactChat(c, pct);
     if (S.current !== c || S.busy || S.compacting || blank()) return;
@@ -1198,13 +1283,39 @@ export async function send(own = null) {
   saveChat(c);
   if (!c.incognito) store.set("current-chat", c.id);
   focusInput();
-  if (gone.length) await rewindFiles(c, gone);     // (the folder as it was before those answers)
-  await answer();
+  if (gone.length) {                               // (the folder as it was before those answers)
+    S.sending = c;
+    await rewindFiles(c, gone);
+    S.sending = null;
+  }
+  if (elsewhere(c)) {
+    unwait(c);
+    S.waits = [...S.waits, c];
+    emit();
+    scrollDown(true);
+    updateCtxMeter();
+    return;
+  }
+  await answer(null, false, null, c);
 }
 // a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
 export function sendNow(text) {
   if (S.busy || S.reload || S.compacting || S.editIndex != null || moving) return;
   send({text});
+}
+// a reply to text selected in an answer (reply.js), that text quoted above it: as if typed, without touching the box.
+// false: it can't go now, and stays where it was written
+export function sendReply(text) {
+  const c = S.current, b = S.busy;
+  if (S.editIndex != null || (b && b.chat === c && b.stopping)) return false;
+  if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return false; }
+  if (S.compacting && S.compacting.chat === c) { toast("info", "This chat is being compacted", "Send it once it's done."); return false; }
+  if (b && b.chat === c) { enqueue(text); return true; }
+  // (nearly full: it waits in the box while the chat is compacted, as a question typed there)
+  const pct = P.auto_compact !== false && !elsewhere(c) ? lastAnswerPct(c) : null;
+  if (pct != null && pct >= AUTO_COMPACT_PCT && !S.draft.trim() && !S.attachments.length) { S.draft = text; send(); return true; }
+  send({text, ...typedAnswer(c.messages)});
+  return true;
 }
 // option `k` of question `q` of the answer `m`, clicked (choices.js): kept on its card while its other questions wait,
 // sent once the last is answered - until then another option can be clicked instead
@@ -1236,6 +1347,7 @@ export function deleteMessage(m) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   // (the answer to an option clicked: the click goes with it, and its card can be answered again)
   const from = m.role === "assistant" && isQuiet(ms, i - 1) ? i - 1 : i, gone = ms.splice(from, i - from + 1);
+  if (i === from + gone.length - 1 && i === ms.length) unwait(c);   // (the question that waited)
   if (S.editIndex != null) cancelEdit();
   // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
   // so the copy there would bring it back at the next load), and a new chat takes its place
@@ -1365,6 +1477,7 @@ export async function forkChat(m) {
   toast("info", "Chat forked", chatTitle(f));
 }
 export function editMessage(i) {
+  if (waiting() && i === S.current.messages.length - 1) { takeBack(); return; }
   if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   if (S.editIndex == null) S.aside = {draft: S.draft, attachments: S.attachments, pasted: S.pasted};
@@ -1478,7 +1591,7 @@ export function addFiles(files) {
     r.readAsText(f);
   }
 }
-// a long text pasted in the box: a file card instead, so the box stays short (Settings › Appearance, on by default)
+// a long text pasted in the box: a file card instead, so the box stays short (Settings › Chat defaults, on by default)
 const PASTE_MIN = 4000;                          // characters: about a page and a half
 export const pasteAsFile = () => store.get("paste-file", true);
 export function setPasteAsFile(on) { store.set("paste-file", !!on); emit(); }
@@ -1576,10 +1689,20 @@ export function exportChat(c = S.current) {
 }
 
 // ------------------------------------------------------------------ clear this browser
+// its chats and settings, and what the server keeps for those chats: the copies of their files, the last day's answers
+// (with Same chats everywhere the server keeps the chats too, for every device: those stay, and the page says so)
 export async function clearBrowser() {
+  const shared = syncOn(), pc = here("this machine", "your PC");
   const ok = await confirmDialog("Clear this browser's chats and settings?",
-    "<p>Deletes every chat, folder, setting and the API key in this browser. Models stay.</p>", "Clear everything", true);
+    (shared ? `<p>Same chats everywhere is on, so your chats come back from ${pc}. Turn it off first to delete them.</p>` : "") +
+    `<p>Deletes every chat, folder, setting and the API key in this browser${shared ? "" : `, and the files and answers ${pc} keeps for them`}. Models stay.</p>`,
+    "Clear everything", true);
   if (!ok) return;
+  if (S.busy) stopAnswer();
+  if (!shared) {
+    try { await api("api/files/forget", {method: "POST", body: {chats: [...S.chats.map((c) => c.id), ...leaving]}}); }
+    catch (e) { toast("error", "Nothing was cleared", e.message, 8000); return; }
+  }
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {
     for (const k of Object.keys(localStorage)) if (["mantissa.", ...OLD_PREFIXES].some((p) => k.startsWith(p)) && !/\.(theme|scheme)$/.test(k)) localStorage.removeItem(k);

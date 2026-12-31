@@ -3,12 +3,12 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
+import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, takePlace, toast, useStore} from "./state.js";
 import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
 import "./read-ahead.js";
-import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
-        updateCtxMeter} from "./chats.js";
+import {cancelEdit, chatById, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
+        takeBack, updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
 import {TuneCard} from "./tune-card.js";
@@ -107,6 +107,7 @@ document.addEventListener("keydown", (e) => {
   if (S.drawer) { S.drawer = false; emit(); return; }
   if (S.editIndex != null) { cancelEdit(); return; }
   if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+  else if (S.view === "chat") takeBack();          // (a question waiting for another chat's answer)
 });
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
@@ -166,14 +167,21 @@ const startQuestion = new URLSearchParams(location.search).get("q");
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
 // the app always opens on the home: a #models, #monitor or #settings the window kept from the last time (a model
 // switch restarts the server and the page with its address) is dropped, so a model not loaded yet no longer opens Models
+// (after a restart this page asked for it goes back where it was instead: state.js reloadHere)
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+const place = takePlace();
+if (place) S.view = place.view;
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
 installTips();
-route();
+if (!place) route();
 whenHealth(() => updateCtxMeter());
-loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
+if (place && place.settings) openSettings(place.settings);
+loadChats().then(() => {
+  const c = place && place.chat && !S.current.messages.length ? chatById(place.chat) : null;
+  if (c) { openChat(c); S.view = place.view; emit(); }
+  if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
   loadZim();                                       // (the offline library, when the server has one)
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)

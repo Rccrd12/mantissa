@@ -408,7 +408,7 @@ class Page(Served):
         self.assertEqual(s, 400)                                              # (already starting again)
 
     def test_tune_runs_live_in_process_and_cancels(self):
-        """Tune for this PC runs in-process over the Models page: only the running model, reports live status with
+        """Tune for this PC runs in-process, shown on the Models page: only the running model, reports live status with
         pre-populated steps from second 0, returns 503 on /v1/* while tuning, refuses a second tune, and cancels cleanly."""
         import threading
         import setup as SU
@@ -438,6 +438,14 @@ class Page(Served):
             s4, e4 = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
             self.assertEqual(s4, 503)
             self.assertIn("tuning", e4["error"]["message"].lower())
+            self.assertEqual(e4["error"]["code"], "tuning")                   # (the web app's question waits for its end)
+            now = self.req("GET", "/metrics")[1]["live"]["tuning"]            # (every page's status says it)
+            self.assertFalse(now["auto"])
+            self.assertTrue(110 <= now["left_s"] <= 120, now)
+            self.assertNotIn("_at", self.req("GET", "/api/models/tune/status")[1])
+            for change in (lambda: self.svc.set_context(65536), lambda: self.svc.set_port(9099)):   # (no restart in it)
+                with self.assertRaisesRegex(ValueError, "tuning"):
+                    change()
             s5, c5 = self.req("POST", "/api/models/tune/cancel", {})
             self.assertEqual((s5, c5["cancelling"]), (200, True))
             for _ in range(50):
@@ -457,6 +465,7 @@ class Page(Served):
                     break
                 time.sleep(0.05)
             self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
+            self.assertIsNone(self.req("GET", "/metrics")[1]["live"]["tuning"])
 
     def test_how_long_a_tuning_takes_here(self):
         self.assertIsNone(self.svc.tune_estimate())                           # (no answer yet)

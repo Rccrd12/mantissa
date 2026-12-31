@@ -2947,6 +2947,7 @@ class Service:
         self.usage = None                                # serve/usage.py's Ledger: the tokens served, per model and day
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "Qwen4 35B-A3B"
+        self.model_shown = None                          # its own name, where the API's id does not say it (models.describe)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # the prompt lookup, when the config says (else the engine's INFO)
         self.reload = None                               # a context change: {state, from, to, started, error}
@@ -2974,7 +2975,7 @@ class Service:
         self.app_quit = None                             # (main: the stop, for Mantissa.exe's POST /api/app/quit)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
-        self.llama_updates = llama_release.Updates()     # Settings > Engines: the same for llama.cpp
+        self.llama_updates = llama_release.Updates()     # Settings > About and updates: the same for llama.cpp
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -3612,6 +3613,8 @@ class Service:
         lim = self.context_limits()
         if not lim["min"] <= n <= lim["max"]:
             raise ValueError(f"the context must be between {lim['min']} and {lim['max']} tokens")
+        if self.tuning():
+            raise ValueError(TUNING_BUSY)
         with self.status_lock:
             if self.reload and self.reload.get("state") in ("waiting", "running"):
                 raise ValueError("the model is already reloading")
@@ -3768,6 +3771,8 @@ class Service:
             raise ValueError("the port must be a number from 1024 to 65535")
         if n == port:
             raise ValueError(f"Mantissa listens on {n} already")
+        if self.tuning():
+            raise ValueError(TUNING_BUSY)
         if not self.config_path:
             raise ValueError("this server runs without a config, so a port cannot be saved: start it with --port")
         if getattr(self, "port_restart", None):
@@ -4175,13 +4180,32 @@ class Service:
         with self.tune_lock:
             return bool(self.tune_state and self.tune_state.get("phase") in ("running", "saving", "cancelling"))
 
+    def forget_chat(self, chat: str) -> None:
+        """A chat the page deleted: its folder of copies and the answers kept for it go too."""
+        jobs_forget_chat(chat)
+        if self.workspaces is not None:
+            self.workspaces.forget(chat)
+        self.previews.forget(chat)
+
+    def tuning_now(self) -> dict | None:
+        """The tuning running, for the status every page shows: {"left_s": the seconds it still takes (None until its first
+        measurements), "auto": whether it started by itself and stops for a question}.  None when none runs."""
+        with self.tune_lock:
+            s = self.tune_state or {}
+            if s.get("phase") not in ("running", "saving", "cancelling"):
+                return None
+            left = s.get("eta_s")
+            if left is not None:                       # (told at the last progress: a step can take minutes)
+                left = max(1, round(left - (time.monotonic() - s.get("_at", time.monotonic()))))
+            return {"left_s": left, "auto": bool(s.get("auto"))}
+
     def tune_snapshot(self) -> dict | None:
-        """Current live tuning snapshot for the Models page overlay, or None if tuning has not run in this session."""
+        """Current live tuning snapshot for the Models page's card, or None if tuning has not run in this session."""
         with self.tune_lock:
             if not self.tune_state:
                 return None
             s = json.loads(json.dumps(self.tune_state))
-        t0 = s.pop("_t0", None)
+        t0, _ = s.pop("_t0", None), s.pop("_at", None)
         if s.get("phase") in ("running", "saving", "cancelling") and isinstance(t0, (int, float)):
             s["elapsed_s"] = round(max(0.0, time.monotonic() - t0), 1)
         return s
@@ -4262,7 +4286,7 @@ class Service:
                 merged = dict(snap)
                 if cancel_ev.is_set() or cur_phase == "cancelling":
                     merged["phase"] = "cancelling"
-                self.tune_state.update(merged)
+                self.tune_state.update(merged, _at=time.monotonic())
 
         err = None
         ok = False
@@ -4372,7 +4396,7 @@ class Service:
         if self.reloading() or self.updater.busy():
             raise ValueError("Mantissa is reloading or updating; try again when it is done")
         if self.tuning():
-            raise ValueError("Mantissa is tuning this model; wait for it to finish, or cancel it, then try again")
+            raise ValueError(TUNING_BUSY)
         if self.pull_slot().busy():                      # (a restart ends the setup that downloads: its output
             raise ValueError("a model is downloading: wait for it to finish, or cancel it, then try again")   # pipe)
 
@@ -5025,6 +5049,7 @@ class Service:
                 "measuring": self.benchmark.running(),   # (the Benchmark page's rounds: in no request's figures)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
                 "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
+                "tuning": self.tuning_now(),        # (Tune for this PC running: the model is not there meanwhile)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -6747,6 +6772,7 @@ llamacpp.LlamaEngine.open_log = staticmethod(lambda path: open_log(path, encodin
 llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
 
 
+TUNING_BUSY = "Mantissa is tuning this model; wait for it to finish, or cancel it, then try again"
 TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "llama")
 AUTO_TUNE_S = 300                       # a tuning that starts by itself: past this the rest stays at its defaults
 AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
@@ -7761,24 +7787,34 @@ class StreamJob:
     cancels it - a dropped connection, or nobody reading it for hours, does not: it runs to its end, and the page
     takes the whole of it up whenever it comes back (JOBS keeps it for a day after it ends)."""
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False):
-        self.id, self.cancel, self.private = jid, cancel, private
+    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False, chat: str | None = None):
+        self.id, self.cancel, self.private, self.chat = jid, cancel, private, chat
         self.items: list = []
         self.done, self.ended = False, None
         self.readers = 0
         self.cv = threading.Condition()
         # its chunks on disk too: a restart keeps the answer (an incognito chat's: in RAM only, PRIVATE_KEEP_S)
         self.log, self.flushed = (None if private else job_file(jid)), time.time()
+        if chat:
+            self._log({"_chat": chat})
         threading.Thread(target=self._run, args=(chunks,), daemon=True, name="strata-job").start()
 
     @classmethod
-    def restored(cls, jid: str, items: list, ended: float) -> "StreamJob":
+    def restored(cls, jid: str, items: list, ended: float, chat: str | None = None) -> "StreamJob":
         """An answer read back from its file after a restart: complete, nothing runs."""
         job = cls.__new__(cls)
         job.id, job.cancel, job.items = jid, threading.Event(), items
         job.done, job.ended, job.readers, job.cv = True, ended, 0, threading.Condition()
-        job.log, job.private = None, False
+        job.log, job.private, job.chat = None, False, chat
         return job
+
+    def drop(self):
+        """Its chat is deleted: it stops if it still runs, and writes nothing more to its file."""
+        self.cancel.set()
+        log, self.log = self.log, None
+        if log is not None:
+            with contextlib.suppress(OSError, ValueError):
+                log.close()
 
     def reader(self, on: bool):
         with self.cv:
@@ -7807,19 +7843,20 @@ class StreamJob:
 
     def _log(self, c, close: bool = False):
         """One chunk to the answer's file (flushed every 2 s and at the end); a disk that fails only stops the file."""
-        if self.log is None:
+        log = self.log                                 # (drop() may take it away meanwhile)
+        if log is None:
             return
         try:
-            self.log.write(json.dumps(c, ensure_ascii=False) + "\n")
+            log.write(json.dumps(c, ensure_ascii=False) + "\n")
             if close or time.time() - self.flushed > 2:
-                self.log.flush()
+                log.flush()
                 self.flushed = time.time()
             if close:
-                self.log.close()
+                log.close()
                 self.log = None
         except (OSError, ValueError, TypeError):
             with contextlib.suppress(OSError, ValueError):
-                self.log.close()
+                log.close()
             self.log = None
 
     def wait(self, n: int, timeout: float):
@@ -7861,6 +7898,15 @@ def _jobs_forget(jid: str) -> None:
             (JOBS_DIR / f"{jid}.jsonl").unlink()
 
 
+def jobs_forget_chat(chat: str) -> None:
+    """The answers kept for a chat, deleted with it (the page's Delete and Clear).  One an older Mantissa kept doesn't say
+    its chat: it goes within the day."""
+    with JOBS_LOCK:
+        for job in [j for j in JOBS.values() if getattr(j, "chat", None) == chat]:
+            job.drop()
+            _jobs_forget(job.id)
+
+
 def jobs_load(folder: Path) -> int:
     """The answers of the last day back from their files after a (re)start, so a page that comes back to one still
     gets it; one that was running when the server stopped ends with a note saying so.  Older files are deleted."""
@@ -7876,7 +7922,7 @@ def jobs_load(folder: Path) -> int:
             if now - mtime > JOB_KEEP_S or not JOB_ID.fullmatch(f.stem):
                 f.unlink()
                 continue
-            items, ended = [], None
+            items, ended, chat = [], None, None
             for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
                     c = json.loads(line)
@@ -7885,11 +7931,14 @@ def jobs_load(folder: Path) -> int:
                 if isinstance(c, dict) and "_done" in c:
                     ended = c["_done"]
                     break
+                if isinstance(c, dict) and "_chat" in c:
+                    chat = c["_chat"]
+                    continue
                 items.append(c)
             if ended is None:
                 items.append({"error": {"type": "server_error", "message": RESTARTED}})
                 ended = mtime
-            found.append(StreamJob.restored(f.stem, items, float(ended)))
+            found.append(StreamJob.restored(f.stem, items, float(ended), chat))
         except (OSError, ValueError, TypeError):
             continue
     with JOBS_LOCK:
@@ -8843,13 +8892,18 @@ def make_handler(svc: Service):
             try:
                 req = json.loads(body or b"{}")
                 chat = req.get("chat") if isinstance(req, dict) else None
+                many = req.get("chats") if isinstance(req, dict) else None
+                if path == "/api/files/forget":                  # one deleted, or every chat of a browser (Clear)
+                    gone = many if isinstance(many, list) else [chat]
+                    if not all(isinstance(c, str) and c for c in gone):
+                        raise ValueError('send {"chat": ..., "path": ...}, or {"chats": [...]} for many')
+                    for c in gone:
+                        svc.forget_chat(c)
+                    self._json(200, {"ok": True})
+                    return
                 if not isinstance(chat, str) or not chat or svc.workspaces is None:
                     raise ValueError('send {"chat": ..., "path": ...}')
-                if path == "/api/files/forget":
-                    svc.workspaces.forget(chat)
-                    svc.previews.forget(chat)
-                    out = {"ok": True}
-                elif path == "/api/files/rewind":                # answers removed: what they changed undone
+                if path == "/api/files/rewind":                # answers removed: what they changed undone
                     turns = req.get("turns")
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
@@ -9284,7 +9338,7 @@ def make_handler(svc: Service):
                                            "reloading" if svc.reloading() else "ok",
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
-                                 "model_label": svc.model_label,
+                                 "model_label": svc.model_label, "model_shown": svc.model_shown,
                                  "images": svc.images_on(),
                                  "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
@@ -9369,7 +9423,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
             elif path == "/api/engines":
-                # Settings > Engines: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
+                # Settings > About and updates: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
                 if self._authorized():
                     self._json(200, svc.engines_info(force="force=1" in self.path))
             elif path == "/api/report":
@@ -9636,7 +9690,10 @@ def make_handler(svc: Service):
                     why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
                            "Mantissa is tuning this model for this PC; try again when it is done" if svc.tuning() else
                            "the model is reloading with a new context size; try again in a minute")
-                    body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
+                    err = {"type": "overloaded_error", "message": why}
+                    if svc.tuning() and not svc.updater.busy():     # (the web app's question waits for its end)
+                        err["code"] = "tuning"
+                    body = json.dumps({"error": err}).encode()
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Retry-After", "30")
@@ -9883,6 +9940,8 @@ def make_handler(svc: Service):
             if not self._own_page("an update can be started"):
                 return
             try:
+                if svc.tuning():
+                    raise ValueError(TUNING_BUSY)
                 state = svc.updater.start(svc)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -10152,7 +10211,8 @@ def make_handler(svc: Service):
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
                     [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel,
-                    private=req["_private"])
+                    private=req["_private"],
+                    chat=req["strata_of_chat"] if isinstance(req.get("strata_of_chat"), str) else None)
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -11311,6 +11371,7 @@ def main() -> int:
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.model_label = mantissa_quants.config_label(own_cfg)     # (configs of every release: by their installer record)
+    svc.model_shown = models.shown_name(own_cfg)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)

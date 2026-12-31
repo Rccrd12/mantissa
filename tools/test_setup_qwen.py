@@ -96,7 +96,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), [["Qwen4 35B A3B", "Qwen4 35B A3B"], ["Inkling 2", "Inkling 2"]])
         head = (ROOT / "serve/web/chat-view.js").read_text(encoding="utf-8")
-        self.assertIn("const name = modelName(S.health.model, true);", head)   # (the header's button: the short form)
+        self.assertIn("const name = nameOf(S.health);", head)   # (the header's button: the name alone, without the quant)
 
     def test_models_page(self):
         from serve import models as M

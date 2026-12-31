@@ -252,7 +252,7 @@ The first model that needs it downloads llama.cpp once, its official release for
 Windows), into `build-llama/`: the latest stable version, each file checked by sha256. When GitHub can't be asked which one
 that is, or it doesn't start on this PC, it is the version this Mantissa was tried with, v1.2.0. It needs an NVIDIA
 GPU from the RTX 20 series on; on Windows and on Linux, x64 and ARM. The Models page says which engine each model runs
-on, and **Settings › Engines** which version of llama.cpp is here: a newer stable one is looked for every six hours and
+on, and **Settings › About and updates** which version of llama.cpp is here: a newer stable one is looked for every six hours and
 installed with a click on **Update**; when the loaded model does not start with it, the version before comes back.
 
 The chats, the API, the tools, the Monitor and the model switch are the same. What is different:

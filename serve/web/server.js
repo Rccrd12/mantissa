@@ -1,7 +1,7 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
-import {api, ctxfmt, esc, fmt, headers, signInAgain} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, levelFor, loadPrefs, modelId, newModelCheck,
+import {api, ctxfmt, esc, fmt, headers, nameOf, signInAgain} from "./lib.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, levelFor, loadPrefs, modelId, newModelCheck, reloadHere,
         setFamily, syncRecommendedPreset, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
@@ -32,7 +32,7 @@ export async function loadHealth() {
       S.current.thinking = P.thinking;
       S.current.thinkingFor = modelId();
     }
-    if (switched) toast("info", `${h.model_label || h.model}: its own settings`, "A new model starts at its standard " +
+    if (switched) toast("info", `${nameOf(h)}: its own settings`, "A new model starts at its standard " +
                         "parameters and thinking level; change them in Settings › Chat defaults.", 6000);
     emit();
     onHealth();
@@ -94,6 +94,33 @@ export async function poll() {
   setTimeout(poll, document.hidden ? 5000 : 1000);               // a hidden tab looks five times less often
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) emit(); });
+
+// ------------------------------------------------------------------ Tune for this PC, while it runs (metrics' live.tuning)
+// {left_s: the seconds it still takes, null until it knows; auto: started by itself, so a question stops it}
+export const tuneLeft = (t) => (!t || t.left_s == null ? "" : t.left_s < 60 ? "under 1 min left" : `${Math.round(t.left_s / 60)} min left`);
+// the one a question waits for (the user started it): chats.js answer
+export const tuningNow = () => {
+  const t = S.conn === "ok" && S.metrics && S.metrics.live && S.metrics.live.tuning;
+  return t && !t.auto ? t : null;
+};
+
+// whether this is Mantissa for Windows' window, and the PC's system: asked once
+export async function loadApp() {
+  if (S.app) return S.app;
+  try { S.app = await api("api/app"); emit(); } catch (e) { /* (not known: nothing that depends on it shows) */ }
+  return S.app;
+}
+// Mantissa for Windows' window: the first-start setup again (Settings > About, and a model with files missing)
+export async function runSetup() {
+  const ok = await confirmDialog("Set Mantissa up again?",
+    "<p>The model closes and the first-start setup opens here. Nothing downloads without asking.</p>" + (S.busy ? "<p>The current answer stops.</p>" : ""), "Set up again");
+  if (!ok) return;
+  try { await api("api/app/setup", {method: "POST", body: {}}); }
+  catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
+  S.hint = "The setup is starting…";
+  emit();
+  toast("info", "Setting Mantissa up again", "It opens here in a few seconds.", 10000);
+}
 
 // ------------------------------------------------------------------ Monitor figures that are computed (unit-tested)
 // The Speculation card: which drafters the engine runs with (the server's engine.speculation, empty: none) and how many of
@@ -344,7 +371,7 @@ export async function reloadWhenBack() {
     await new Promise((res) => setTimeout(res, 2000));
     try {
       const r = await fetch("health", {cache: "no-store"});
-      if (r.ok && (down || i > 10)) { location.reload(); return; }
+      if (r.ok && (down || i > 10)) { reloadHere(); return; }
     } catch (e) { down = true; }
   }
 }
@@ -437,7 +464,7 @@ export async function loadUpdate(force = false) {
 }
 import {store} from "./lib.js";
 
-// Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
+// Settings > About and updates: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
 // hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update, or its first
 // install (picker.js), as it runs
 let enginesTimer = 0;
@@ -464,12 +491,12 @@ export function newerLlama() {
   const l = S.engines && S.engines.llama;
   return l && l.newer && l.latest && !(l.state && l.state.state === "updating") ? l.latest : null;
 }
-// a newer llama.cpp said once, in a corner note that opens Settings > Engines (its dot there stays)
+// a newer llama.cpp said once, in a corner note that opens Settings > About and updates (its dot there stays)
 export function announceEngines() {
   const v = newerLlama();
   if (!v || store.get("engine-told") === v.tag) return;
   store.set("engine-told", v.tag);
-  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "engines"; emit(); }});
+  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "about"; emit(); }});
 }
 export async function updateLlama() {
   try { await api("api/engines", {method: "POST", body: {}}); }
@@ -536,7 +563,7 @@ export async function watchUpdate(to) {
     }
     if (h.version === to) {
       toast("success", `Updated to v${to}`, "Reloading the page…", 4000);
-      setTimeout(() => location.reload(), 1200);
+      setTimeout(reloadHere, 1200);
       return;
     }
     if (h.status === "updating") continue;

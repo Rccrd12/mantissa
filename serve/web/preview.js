@@ -187,13 +187,15 @@ export function PreviewPane() {
     catch (e) { toast("error", "Can't open the folder", e.message); }
   };
   // the edge: dragged, the panel wider or narrower (the chat keeps room of its own)
+  const fit = (pane, w) => {
+    const side = document.querySelector(".side"), left = side ? side.getBoundingClientRect().right : 0;
+    return Math.round(Math.max(MIN_W, Math.min(pane.getBoundingClientRect().right - left - CHAT_MIN, w)));
+  };
   const grip = (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
-    const right = e.currentTarget.parentElement.getBoundingClientRect().right;
-    const side = document.querySelector(".side"), left = side ? side.getBoundingClientRect().right : 0;
-    const max = () => Math.max(MIN_W, right - left - CHAT_MIN);
-    const move = (ev) => { PV.w = Math.round(Math.min(max(), Math.max(MIN_W, right - ev.clientX))); setW(PV.w); };
+    const pane = e.currentTarget.parentElement, right = pane.getBoundingClientRect().right;
+    const move = (ev) => { PV.w = fit(pane, right - ev.clientX); setW(PV.w); };
     const up = () => { setDrag(false); store.set("preview-w", PV.w); removeEventListener("pointermove", move); removeEventListener("pointerup", up); };
     setDrag(true);
     addEventListener("pointermove", move);
@@ -203,7 +205,8 @@ export function PreviewPane() {
     const d = e.key === "ArrowLeft" ? 24 : e.key === "ArrowRight" ? -24 : 0;
     if (!d) return;
     e.preventDefault();
-    PV.w = Math.max(MIN_W, PV.w + d);
+    const pane = e.currentTarget.parentElement;
+    PV.w = fit(pane, pane.offsetWidth + d);          // (from the width it has: a narrow window shows less than the one kept)
     setW(PV.w);
     store.set("preview-w", PV.w);
   };

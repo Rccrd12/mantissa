@@ -877,6 +877,47 @@ console.log(JSON.stringify([{seconds: 441}, {seconds: 50}, {seconds: null}].map(
         self.assertEqual(got, [f"Gemma 4 26B-A4B may answer faster after {t} of measuring."
                                for t in ("about 7 minutes", "about 1 minute", "a few minutes")])
 
+    def test_a_reply_quotes_the_text_selected(self):
+        got = self.node("""
+const r = await import(web + "/reply.js");
+const q = [r.quoted("one\\n\\n\\n\\ntwo\\n"), r.quoted("a = 1\\n  b = 2", true), r.quoted("len(x)", true), r.quoted("a `b` c", true),
+           r.quoted("```\\nx\\n```", true)];
+console.log(JSON.stringify({q, said: [...q.map((x) => r.said(x + "\\n\\nwhy?")), r.said("> only a quote"), r.said("plain\\n> later"), r.said("")]}));""")
+        self.assertEqual(got["q"], ["> one\n>\n> two", "```\na = 1\n  b = 2\n```", "> `len(x)`", "> `` a `b` c ``",
+                                    "````\n```\nx\n```\n````"])
+        self.assertEqual(got["said"], ["why?"] * 5 + ["> only a quote", "plain\n> later", ""])
+
+    def test_a_reply_leaves_the_message_box_as_it_is(self):
+        got = self.node("""
+const {S} = await import(web + "/state.js");
+const ch = await import(web + "/chats.js");
+document.getElementById = () => null;
+const out = {}, wait = () => new Promise((ok) => setTimeout(ok, 5));
+const other = {id: "o", title: "Other", messages: []};
+S.current = {id: "c", title: "T", messages: [{id: "1", role: "user", text: "q"}, {id: "2", role: "assistant", text: "a"}]};
+S.chats = [S.current, other];
+S.draft = "mine";
+S.busy = {chat: other};                             // (another chat answers: it waits, and a second one joins it)
+out.sent = [ch.sendReply("> a\\n\\none")]; await wait();
+out.sent.push(ch.sendReply("> b\\n\\ntwo")); await wait();
+out.waits = [S.waits.length, S.current.messages.length, S.current.messages[2].text, S.draft];
+S.waits = []; S.current.messages.pop();
+S.busy = {chat: S.current};                         // (this chat answers: at the next step)
+out.sent.push(ch.sendReply("> a\\n\\nthree")); await wait();
+out.queue = [ch.queueOf().map((x) => x.text), S.current.messages.length, S.draft];
+S.busy.stopping = true;
+out.refused = [ch.sendReply("x")];
+S.busy = null; S.compacting = {chat: S.current};
+out.refused.push(ch.sendReply("x"));
+S.compacting = null; S.reload = {}; out.refused.push(ch.sendReply("x"));
+S.reload = null; S.editIndex = 0; out.refused.push(ch.sendReply("x"));
+console.log(JSON.stringify(out));
+process.exit(0);""")
+        self.assertEqual(got["sent"], [True, True, True])
+        self.assertEqual(got["waits"], [1, 3, "> a\n\none\n\n> b\n\ntwo", "mine"])
+        self.assertEqual(got["queue"], [["> a\n\nthree"], 2, "mine"])
+        self.assertEqual(got["refused"], [False] * 4)
+
     def test_the_model_names_a_chat_from_its_start(self):
         got = self.node("""
 const cn = await import(web + "/chat-names.js");
@@ -1262,6 +1303,41 @@ console.log(JSON.stringify(out));""")
         for n in ("mistral", "gemma"):                                    # (each one there to be served)
             self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
+    def test_one_name_for_the_model_on_every_page(self):
+        # the model as Models writes it, and its files' quant; a file of this PC keeps its whole name
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const say = (h) => [lib.nameOf(h), lib.quantOf(h), lib.fullNameOf(h)];
+console.log(JSON.stringify([say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · unsloth UD-Q4_K_S"}),
+  say({model: "glm-4.7-flash", model_shown: "GLM-4.7-Flash", model_label: "GLM-4.7-Flash · someone Q4_K_M"}),
+  say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · local My Mix.gguf"}), say({model: "inkling-2", model_label: null})]));""")
+        self.assertEqual(got, [["Qwen4 35B A3B", "UD-Q4_K_S", "Qwen4 35B A3B · UD-Q4_K_S"],
+                               ["GLM-4.7-Flash", "Q4_K_M", "GLM-4.7-Flash · Q4_K_M"],
+                               ["Qwen4 35B A3B", "My Mix.gguf", "Qwen4 35B A3B · My Mix.gguf"], ["Inkling 2", "", "Inkling 2"]])
+
+    def test_the_search_offers_only_the_settings_there_are(self):
+        # the window's own settings in the window, the thinking budget with a model that has one; the moved ones where they are
+        got = self.node("""
+const cm = await import(web + "/commands.js"), S = st.S;
+S.current = {messages: []};
+const find = (q) => { const f = cm.findCommands(q); return [...f.named, ...f.others].map((x) => [x.label, x.sub]); };
+const out = {browser: [find("keep running"), find("thinking budget")]};
+S.app = {window: true}; S.thinkBudget = {supported: true, budget: 0};
+out.window = [find("keep running"), find("thinking budget")];
+out.moved = [find("open the preview"), find("long pasted"), find("llama")];
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["browser"], [[], []])
+        self.assertEqual([[x[0] for x in f] for f in got["window"]], [["Keep running in the background"], ["Thinking budget"]])
+        self.assertEqual(got["moved"], [[["Open the Preview by itself", "Chat defaults"]],
+                                        [["Turn long pasted text into a file", "Chat defaults"]], [["llama.cpp", "About and updates"]]])
+
+    def test_a_tuning_with_nothing_to_try_says_so(self):
+        got = self.node("""
+const m = await import(web + "/models.js");
+const t = {time: 1, tried: [], settings: {}, date: "Dec 31"};
+console.log(JSON.stringify([m.nothingToTune(t), m.nothingToTune({...t, tried: [{}]}), m.nothingToTune({...t, failed: true}), m.nothingToTune(null)]));""")
+        self.assertEqual(got, [True, False, False, False])
+
     def test_inkling_its_five_efforts(self):
         # Inkling 2 ("inkling-2"): Off and the efforts minimal / low / medium / high / xhigh, High its default; the
         # fastest Turbo level is Off; its name as people write it
@@ -1413,6 +1489,52 @@ console.log(JSON.stringify(out));""")
         self.assertIn("<title>Mantissa</title>", page)
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "OFL-manrope.txt").is_file())
+
+    def test_a_tuning_or_a_restart_is_said_as_such_everywhere(self):
+        # (2026-12-31) the sidebar's status: a restart the user asked for is not a server that is gone, and Tune for this
+        # PC says its time left instead of Not loaded; the answer being written before either comes first
+        got = self.node("""
+const {status} = await import(web + "/sidebar.js"), S = st.S;
+const say = (live, more = {}) => { Object.assign(S, {conn: "ok", restart: null, turbo: null, metrics: {live}}, more); const s = status(); return [s.tone, s.text]; };
+const out = {
+  gone: say({state: "idle"}, {conn: "down"}),
+  restart: say({state: "idle"}, {conn: "down", restart: {why: "settings"}}),
+  turbo: say({state: "idle"}, {conn: "down", turbo: {restarting: true}}),
+  finishing: say({state: "reading"}, {restart: {why: "settings"}}),
+  tuning: say({state: "unloaded", tuning: {left_s: 250, auto: false}}),
+  almost: say({state: "unloaded", tuning: {left_s: 20, auto: false}}),
+  start: say({state: "unloaded", tuning: {left_s: null, auto: true}}),
+  before: say({state: "reading", tuning: {left_s: null, auto: false}}),
+};
+// a question waits for the one the user started, not for one a question stops
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; out.waits = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: true}}}; out.auto = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; S.conn = "down"; out.lost = !!sv.tuningNow();
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"gone": ["danger", "Server not reachable"], "restart": ["info", "Restarting"],
+                               "turbo": ["info", "Restarting"], "finishing": ["info", "Reading"],
+                               "tuning": ["info", "Tuning · 4 min left"], "almost": ["info", "Tuning · under 1 min left"],
+                               "start": ["info", "Tuning"], "before": ["info", "Reading"],
+                               "waits": True, "auto": False, "lost": False})
+
+    def test_only_a_reload_the_page_asked_for_goes_back_where_it_was(self):
+        # (2026-12-31) after Save and restart or a model switch the page reopens where it was; F5 and a new start stay on
+        # the home (one use, a minute at most)
+        got = self.node("""
+const kept = {}, S = st.S; let loads = 0;
+globalThis.sessionStorage = {getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; }, removeItem: (k) => { delete kept[k]; }};
+globalThis.location.reload = () => { loads++; };
+const out = {none: st.takePlace()};
+Object.assign(S, {view: "models", settings: null, current: {id: "c1", messages: [{}]}});
+st.reloadHere(); const p = st.takePlace(); out.back = [p.view, p.chat, p.settings]; out.again = st.takePlace();
+S.current = {id: "c2", messages: [{}], incognito: true}; st.reloadHere(); out.incognito = st.takePlace().chat;
+st.reloadHere(); const k = Object.keys(kept)[0]; kept[k] = JSON.stringify({...JSON.parse(kept[k]), at: Date.now() - 61000});
+out.late = st.takePlace(); out.loads = loads;
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"none": None, "back": ["models", "c1", None], "again": None, "incognito": None, "late": None,
+                               "loads": 3})
 
     def test_help_says_what_looks_wrong_and_only_the_fixes_that_apply(self):
         # Settings' Help (2026-12-11): the checks say only what the numbers show - a full RAM, the page file, a hot GPU,

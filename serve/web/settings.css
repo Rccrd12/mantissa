@@ -394,6 +394,7 @@
 .seg--fill button { flex: 1 1 0; }
 .phone-secret { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .phone-secret .input { flex: 0 1 280px; min-width: 0; height: 34px; }   /* (as tall as its button beside it) */
+.phone-secret--path .input { flex: 1 1 280px; }
 .phone-secret .callout { flex: 1 1 100%; }
 .input.input--pin { font-family: var(--st-font-mono); letter-spacing: .3em; }
 .input.input--pin::placeholder { font-family: var(--st-font); letter-spacing: normal; }

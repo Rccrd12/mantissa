@@ -99,6 +99,6 @@ Mantissa reads GGUF files, so a new model can come in as soon as someone publish
 1. **A new fine-tune or quant of a model Mantissa runs**, such as a Qwen4-35B-A3B fine-tune or another quant of Gemma 4 26B-A4B: it goes through that model's own setup and runs the same day, on the same engine.
 2. **A new model in the Qwen3 MoE or DeepSeek 2 family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, `--mtp-nextn 1` drafts with it.
 3. **Another MoE, or a dense model**, of an architecture llama.cpp has: it runs on llama.cpp. A MoE can get an engine of Mantissa's later: its pieces are written, checked against llama.cpp token by token, and come with an update.
-4. **An architecture neither has**: the setup says so and downloads nothing. llama.cpp's update in Settings › Engines may bring it.
+4. **An architecture neither has**: the setup says so and downloads nothing. llama.cpp's update in Settings › About and updates may bring it.
 
 To know which case a new model is before downloading it, add it on the Models page, which reads only the header, or run `python tools/gguf_inspect.py hf:ORG/REPO/PATH.gguf`, which lists its pieces and which of them Mantissa has. A model you'd like Mantissa to run, or numbers from your card, are welcome as an [issue](https://github.com/Rccrd12/mantissa/issues/new/choose) or a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).

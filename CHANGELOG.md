@@ -7,6 +7,49 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Tune for this PC no longer covers the app.** It runs in a card on the Models page, in the app's own colors. The status
+says Tuning with the time left on every page, and a question sent meanwhile waits and is answered when it ends. It ended in
+"The answer failed" before.
+
+**After a restart you asked for, the page goes back where it was.** Saving engine settings, a model switch or Undo this
+tuning left you on the empty home, with "Server not reachable" in red meanwhile; now it says Restarting. Opening the app
+and F5 still start on the home.
+
+**Clear chats and settings deletes what the PC kept for those chats too:** the copies of their files and the last day's
+answers. Deleting one chat takes its answers as well. Data and privacy says what stays on the PC and for how long; it said
+"The server keeps none".
+
+**Engine settings asks before it drops changes** when Esc, × or a click outside closes it. The window keeps one height, so
+its tabs no longer move under the pointer, and the GPU choice shows only with more than one GPU.
+
+**Deleting a chat asks first**, and Undo opens it again if it was the one on screen.
+
+**A question sent while another chat answers waits for its turn.** It shows in its chat with Take back, and is answered
+when the other one ends. A question left without an answer has an Answer button.
+
+**Select a part of an answer and reply to it there.** A small box opens beside the text; what you write goes as a question
+with that text quoted above it, and the message box keeps what it holds. Quoting code keeps it as code.
+
+**In the chat:**
+- A chat is dragged onto a folder in the sidebar, or out of it.
+- With a wide Preview the message box puts its text on a row of its own, where it was squeezed to a few words.
+- An incognito chat says so in a line over the message box, where a note covered the first message.
+- Pasting a picture into a model that doesn't read images says why nothing was added.
+- A chat made with Fork has its own mark in the sidebar.
+
+**On a phone** the chat has its ⋯ menu, with the title and the Preview, and the buttons under a message are larger.
+
+**On the Models page:**
+- The tuning that starts by itself is one line above the models; Cancel tuning says it won't start again by itself.
+- The model running here shows when it was tuned and what that gained.
+- A model with missing files has the button that repairs it, or this system's command.
+- A tuning with nothing to try says so, where it said the defaults were already the fastest.
+
+**In Settings:** Engines is part of About and updates, and what happens while you chat moved from Appearance to Chat
+defaults. Search offers only the settings this PC and model have. The model has the same name on every page.
+
 ## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's

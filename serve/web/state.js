@@ -19,6 +19,8 @@ export const S = {
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down, st}: an update in progress (st: the Windows app's download, GET /api/update's state)
   updateShow: null,         // the update card in the top right corner: "card", "pill" (folded by Later) or null
+  app: null,                // GET /api/app: Mantissa for Windows' window, this PC's system (server.js loadApp)
+  restart: null,            // {why, name}: Mantissa starting again as this page asked (models.js watchRestart)
   reload: null,             // {to}: a context reload in progress (the composer waits)
   shared: {on: false, now: null},   // GET /settings: these settings as every API client's defaults
 
@@ -37,6 +39,8 @@ export const S = {
   pasted: [],               // the pieces of the draft that were pasted (guard.js)
   aside: null,              // {draft, attachments, pasted}: the box's own words while a message is edited in it
   queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
+  waits: [],                // chats whose last question waits for the answer in another chat (chats.js nextWaiting)
+  sending: null,            // the chat whose question goes in a moment (its folder put back first: chats.js send)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   ctx: {tokens: null, approx: false, why: ""},
 };
@@ -82,6 +86,28 @@ export function dismissToast(id) { S.toasts = S.toasts.filter((t) => t.id !== id
 export async function copyText(text, quiet = false) {
   await writeClipboard(text);
   if (!quiet) toast("success", "Copied to clipboard", "", 1800);
+}
+
+// ------------------------------------------------------------------ the page loaded again after a restart it asked for
+// Saving engine settings, a model switch, Undo this tuning, Turbo, an update: Mantissa starts again and the page loads
+// again with it (S.restart meanwhile: the status says Restarting, not that the server is gone).  Where the user was - the
+// page, the chat open, Settings - waits in this tab for that load (app.js).  Only then: the app opened again, or F5, still
+// starts on the home.
+const PLACE = "mantissa.place", PLACE_MS = 60000;
+export function reloadHere() {
+  const c = S.current;
+  try {
+    sessionStorage.setItem(PLACE, JSON.stringify({at: Date.now(), view: S.view, settings: S.settings || null,
+                                                  chat: c && c.messages.length && !c.incognito ? c.id : null}));
+  } catch (e) { /* (no storage: the home) */ }
+  location.reload();
+}
+export function takePlace() {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(PLACE));
+    sessionStorage.removeItem(PLACE);
+    return p && Date.now() - p.at < PLACE_MS ? p : null;
+  } catch (e) { return null; }
 }
 
 // ------------------------------------------------------------------ dialogs
