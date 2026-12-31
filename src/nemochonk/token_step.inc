@@ -189,12 +189,12 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, (size_t) env_int("NEMO_DIRECT_KB", 2048, 4, 65536) << 10))
-            std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
+        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, slot_bytes))
+            std::fprintf(stderr, "nemochonk: no reads past the file cache\n");
     }
 
-    // ---- NEMO_DIRECT=1: the experts only the file has, read past the system's file cache (incoming.hpp).  Off: faster in
-    // the bench, slower here, 2.4 ms a layer against 0.9 on the laptop, and 4.3 against 1.9 with a file in 241,000 fragments
+    // ---- NEMO_DIRECT: the experts only the file has, read past the system's file cache (incoming.hpp), a matrix at a time,
+    // once nothing maps the file (file_unmap)
     strata::moe::Incoming incoming;
     static constexpr int INCOMING = 48;   // (more than a layer of a step picks)
     // a slot for expert e of layer l, the m-th with experts, held for its job; -1: none
@@ -590,7 +590,7 @@
         if (room.size() < n + 64) room.resize(n + 64);   // (the products' loads may end past the last row)
         const uint64_t from = dn ? l.dn_foff + (uint64_t) e * l.dn_bytes : l.up_foff + (uint64_t) e * l.up_bytes;
         if (rd.read(0, l.exp_file, from + at, room.data(), n)) return room.data();
-        if (unmapped) die("the model's file can't be read any more");
+        if (!l.host_up) die("the model's file can't be read any more");
         return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
     }
     // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: the pieces to ask of the disk, then the

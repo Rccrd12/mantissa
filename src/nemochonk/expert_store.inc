@@ -23,13 +23,14 @@
 //
 // Where some experts fit nowhere here (IQ3_XXS and 32 GB), a step waits for the SSD at each one it picks, and those a text
 // needs change with its subject.  So an expert stays here for having been picked lately, rather than often (store_worth); one
-// the file gave comes in at once, to a somewhat larger place if need be (store_fits); and the ordinary RAM takes most of
-// what the system would keep of the file, where the last experts read are, whatever they are worth.
+// the file gave comes in at once, to a somewhat larger place if need be (store_fits).  On Windows they are also read past the
+// system's file cache (NEMO_DIRECT), and the ordinary RAM takes most of what that cache would have.
 //
 //   NEMO_LINK=0/auto/1-100   off, on (the default with NEMO_STEP's path), or a fixed share of a layer's absent experts in percent
 //   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a sixth of the PC's is, 3 GB at least)
-//   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5; 0: never)
+//   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5, 2.5 with NEMO_DIRECT; 0: never)
 //   NEMO_LINK_RECENT=0/1     who was picked lately stays, or who was picked most (on where the experts don't all fit)
+//   NEMO_DIRECT=0/1          the experts of the file read past the system's cache (on where NEMO_LINK_RECENT is, on Windows)
 //   NEMO_LINK_CHECK=1        after every step some of its experts held against the file, and who is where
 
     struct ExpertStore {
@@ -443,7 +444,12 @@
         // chosen here: a little more than what gives RAM back is left to it)
         const double need = (1.0 - cached) * bytes / 1073741824.0;
         store.recent = env_on("NEMO_LINK_RECENT", need > (asked ? gb : store_free_gb() + (double) store.ahead.size() - leave));
-        store.direct = env_on("NEMO_DIRECT", false);
+#if defined(_WIN32)
+        store.direct = env_on("NEMO_DIRECT", store.recent) && can_unmap();
+#else
+        store.direct = env_on("NEMO_DIRECT", false) && can_unmap();
+#endif
+        if (store.direct && !std::getenv("NEMO_LINK_FREE")) store.least = 2.5;
         store.half = (float) env_int("NEMO_LINK_HALF", store.direct ? 128 : 2048, 1, 1 << 20);
         store.wide = store.recent ? env_int("NEMO_LINK_WIDE", 130, 100, 200) : 100;
         const double plain = asked || !store.recent || !store.direct ? leave : later + store.least + 1.0;
