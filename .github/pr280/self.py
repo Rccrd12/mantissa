@@ -23,7 +23,7 @@ def args_of(exact: bool) -> list:
             given.pop(0)
         else:
             out.append(x)
-    return out + (["--cpu-threads", "0"] if exact else [])
+    return out                                  # (main's engine takes the CPU lane's threads from its environment alone)
 
 
 def serve(tag: str, exe: str, fresh: bool, exact: bool = True) -> dict:
@@ -89,7 +89,10 @@ RUNS = [("new", "new", False, True), ("new fresh", "new", True, True), ("main", 
         ("new as set up, fresh 2", "new", True, False)]
 PAIRS = [("main", "main fresh"), ("new", "new fresh"), ("new fresh", "new fresh 2"), ("new as set up", "new as set up, fresh"),
          ("new as set up, fresh", "new as set up, fresh 2")]
+ONLY = os.environ.get("VARIANTS")
 for tag, exe, fresh, exact in RUNS:
+    if ONLY and tag not in ONLY.split("|"):
+        continue
     if time.time() > END:
         break
     R[tag] = serve(tag.replace(" ", "-").replace(",", ""), exe, fresh, exact)
