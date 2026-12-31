@@ -308,13 +308,12 @@ const ENGINES = [{id: "mantissa", icon: "mantissa", name: "Mantissa Engine", lin
                  {id: "llama", icon: "box", name: "llama.cpp", line: "Usually slower unless the whole model fits in VRAM."}];
 const DRAFT_LINES = {auto: "Uses whichever is faster as it writes.", dflash2: "Guesses whole blocks. Best on JSON and tables.",
   mtp: "Guesses the next words, so answers come faster.", none: "The model writes on its own."};
-// what the app doesn't offer yet for a model that has it: Inkling's drafter, Qwen3.8's images
-export const notYet = (family, model) => ({draft: family === "ik2", images: family === "qwen" && !/^qwen4-/.test(model)});
-export const noDraft = (family, model) => (notYet(family, model).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
-// (a model whose images the setup can add, set up without them: Qwen4, Inkling)
-const withImages = (family, model) => family === "ik2" || /^qwen4-/.test(model);
-export const noImages = (family, model, textOnly) => (notYet(family, model).images ? "Mantissa can't read images with this model yet."
-  : withImages(family, model) && !textOnly ? "Set up without images." : "This model reads text only.");
+// what the app doesn't offer yet for a model that has it: Inkling's drafter
+export const notYet = (family) => ({draft: family === "ik2"});
+export const noDraft = (family, model) => (notYet(family).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
+// (a model whose images the setup can add, set up without them: Qwen4, Qwen3.8, Inkling)
+const withImages = (family, model) => family === "ik2" || /^qwen(4|3\.8)-/.test(model);
+export const noImages = (family, model, textOnly) => (withImages(family, model) && !textOnly ? "Set up without images." : "This model reads text only.");
 const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
 const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);

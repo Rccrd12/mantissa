@@ -27,11 +27,16 @@ UNREAD = ("TQ2_T", "TQK4", "TQK5", "TQK6", "TQK7", "TQP5", "TQP6", "TQP7")   # (
 
 
 def write(src: Path, dst: Path, g: GGUFFile | None = None) -> None:
-    """`src`'s metadata, byte for byte, in a GGUF without tensors at `dst`."""
+    """`src`'s metadata, byte for byte, in a GGUF without tensors at `dst` - but for how many parts it is split in: this
+    one is whole, and llama.cpp would look for the others beside it."""
     g = g or GGUFFile(src)
     with open(src, "rb") as f:
         head = f.read(g.metadata_end)
     head = head[:8] + struct.pack("<Q", 0) + head[16:]           # (magic, version, tensors, metadata entries)
+    count = struct.pack("<Q", 11) + b"split.count" + struct.pack("<I", 2)   # (a uint16)
+    at = head.find(count) + len(count)
+    if at >= len(count):
+        head = head[:at] + struct.pack("<H", 1) + head[at + 2:]
     head += bytes(-len(head) % g.alignment)
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")

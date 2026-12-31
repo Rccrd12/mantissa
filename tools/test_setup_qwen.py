@@ -219,6 +219,12 @@ class Vision(unittest.TestCase):
         got = GGUFFile(voc)
         self.assertEqual((got.metadata, got.tensors), (GGUFFile(gyro).metadata, []))
         self.assertEqual(voc.stat().st_size % 32, 0)
+        # (the first part of a split file: the copy says it is whole, else llama.cpp looks for the others)
+        parts = self.d / "parts.gguf"
+        b = plain.read_bytes()
+        parts.write_bytes(b[:16] + struct.pack("<Q", 3) + s("split.count") + struct.pack("<IH", 2, 3) + b[24:])
+        vision_vocab.write(parts, voc)
+        self.assertEqual(GGUFFile(voc).metadata, {**GGUFFile(plain).metadata, "split.count": 1})
 
     def test_config(self):
         """The config: "vision" and the engine's --vision with the encoder, neither without; a setup again writes them
@@ -819,6 +825,12 @@ class Qwen4(unittest.TestCase):
         with patch.object(mantissa, "ROOT", self.d):
             mantissa.qwen_sync()
             self.assertEqual(mantissa.profile_dims(key), (48, 512))
+        # (its own image encoder, also where the manifest was written before it had one: Qwen4's is 2048 wide, not 2560)
+        v = mantissa.qwen_vision_model(key)
+        self.assertEqual((v["repo"], v["revision"], v["files"]), ("unsloth/Qwen3.8-Flash-Next-GGUF", m["revision"],
+                                                                  {"mmproj-F16.gguf": 904004000}))
+        self.assertEqual(v["sha256"], {"mmproj-F16.gguf": "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"})
+        self.assertTrue(v["about"].startswith("Qwen3.8-Flash-Next's vision tower"))
         d = self.d / "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
         pack = d / "pack"
         (pack / "tokenizer").mkdir(parents=True)

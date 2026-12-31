@@ -188,13 +188,16 @@ QWEN4_EXTERNAL: set = set()
 QWEN4_FOLDERS: dict = {}
 # Another model of the Qwen4 engine's architecture (qwen4exp) added the same way: Qwen3.8-Flash-Next, 48 layers of 512
 # experts.  Its own model on the Models page - its config (config_stem), its served name (qwen_model_id), its drafter
-# (QWEN_MTP_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters and image encoder are sized for Qwen4.
+# (QWEN_MTP_MANIFESTS), its image encoder (QWEN_VISION_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters
+# and image encoder are sized for Qwen4.
 # What tells them apart is the file's shape (QWEN4_SHAPE); its manifest's "model" names it, its quants by their keys
 QWEN4_NAME, QWEN4_ID = "Qwen4-35B-A3B", "qwen4-35b-a3b"
 QWEN4_SHAPE = {"layers": 40, "experts": 256}       # (40 decoder layers, 256 routed experts)
 QWEN4_MODELS: dict = {}
 # its MTP layer where the model's files have none (tools/qwen/<manifest>: a GGUF of the layer alone), by model
 QWEN_MTP_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_mtp.json"}
+# its image encoder, the same for every quant (tools/qwen/<manifest>), by model
+QWEN_VISION_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_vision.json"}
 
 
 # The files of the setup's lists nobody ran with Mantissa yet: the Models page says "Not tested" on them, as on every file

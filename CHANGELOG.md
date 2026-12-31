@@ -13,6 +13,9 @@ repository's git history and on Project Maya's releases page.
 its Images switch. The encoder uses the GPU only while it reads a picture. A model already set up gets it from the Models
 page or by running the setup again.
 
+**Qwen3.8-Flash-Next reads pictures too**, with its own image encoder, 0.9 GB. Run its setup again to add it to a model
+already set up.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks

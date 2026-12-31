@@ -5698,12 +5698,16 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
 
 
 def qwen_vision_model(quant: str = QWEN4) -> dict | None:
-    """The model's vision tower as offer_download's form (its manifest's "vision": llama.cpp's mmproj of it), or None
-    when the manifest names none."""
-    man = read_json(QWEN_UNSLOTH[quant][1]).get("vision") or {}
+    """The model's vision tower as offer_download's form (its manifest's "vision": llama.cpp's mmproj of it; another model
+    of the engine: Q.QWEN_VISION_MANIFESTS's), or None when there is none for it."""
+    of = read_json(QWEN_UNSLOTH[quant][1])
+    model = of.get("model") or Q.QWEN4_NAME
+    if model in Q.QWEN_VISION_MANIFESTS:               # (a manifest written before it had one says none)
+        of = read_json(ROOT / "tools" / "qwen" / Q.QWEN_VISION_MANIFESTS[model])
+    man = of.get("vision") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
-    return {"about": "Qwen4-35B-A3B's vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
+    return {"about": f"{model}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
             "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
@@ -6202,7 +6206,8 @@ def qwen_external(repo: str, quant: str) -> str:
         "_": f"{model} as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
              f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not made by "
              "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  " +
-             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
+             ("The vision tower: unsloth's." if qwen4 or model in Q.QWEN_VISION_MANIFESTS else
+              "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": org, "variant": variant,
         "name": folder, "model": model, "quant": hit, "repo": repo,
         "revision": m["revision"], "folder": m.get("folder", ""), **({"gated": True} if gated else {}),
@@ -6270,7 +6275,8 @@ def qwen_local(gguf: str) -> str:
     return write_external(key, {
         "_": f"{model} in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
              "by the setup: not made by unsloth, not tried by Mantissa.  " +
-             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
+             ("The vision tower: unsloth's." if qwen4 or model in Q.QWEN_VISION_MANIFESTS else
+              "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": "local", "variant": "", "local": str(first.parent),
         **({} if qwen4 else {"shape": {"layers": c.get("layers"), "experts": c.get("experts")},
                              "context_trained": c.get("context_trained")}),
@@ -6326,7 +6332,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     quant = choose_qwen_quant(a, prev, total, card_gib if card_gib > 0 else vram)
     m = qwen_entry(quant)
     # (another model of the Qwen4 engine, Qwen3.8-Flash-Next: its own config, drafter and contexts; Qwen4's DFlash 2
-    #  drafter, image encoder, language correction and Q8_0 n-gram table are Qwen4's alone)
+    #  drafter, language correction and Q8_0 n-gram table are Qwen4's alone)
     qwen4 = m["model"] == Q.QWEN4_NAME
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
@@ -6379,7 +6385,8 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     old = read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json")
     langfix = qwen_langfix_step(a, models, old) if qwen4 else None
     ngram = qwen_ngram_step(a, models, d / m["ngram"], old) if qwen4 else d / m["ngram"]
-    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant) if qwen4 else None   # 7
+    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant) \
+        if qwen4 or qwen_vision_model(quant) else None   # 7
     # (the Models page's download: the config of the same model kept - Qwen4's, maybe the one running now)
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen" and
                  (read_json(c).get("model_name") or QWEN4_MODEL_NAME) == QWEN_UNSLOTH[quant][2]), None) \

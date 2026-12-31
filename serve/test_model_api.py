@@ -775,7 +775,8 @@ class OtherQuantsTest(unittest.TestCase):
                 ("Q6", False, "qwen4-35b-a3b", "unsloth UD-Q6_K", "qwen4-35b-hf-ud-q6_k"),
                 ("Q1", False, "qwen3.8-flash-next", "AgentionAI Gyro-TQ1_0", "qwen4-35b-hf-agentionai-q-tq1_0"),
                 ("Q3", False, "gemma-4-26b-a4b", "ISTA-DASLab GSQ-RCO-IQ3_S", "ISTA-DASLab/G-GGUF:IQ3_S")])
-            self.assertEqual([c["choices"]["images"] for c in got.values()], [True, False, True])
+            self.assertEqual([c["choices"]["images"] for c in got.values()], [True, True, True])
+            self.assertEqual(got["agentionai/Q-GGUF:TQ1_0"]["parts"]["images"], 0.9)
             self.assertEqual([m for m in self.cat(ccs=(70,)) if m["id"] == "ISTA-DASLab/G-GGUF:IQ3_S"], [])   # (no GPU its engine runs on)
             p = self.root / "mantissa-gemma.json"
             p.write_text(json.dumps({"exe": "mantissa-gemma4", "installer": {"family": "gemma4", "quant": "ISTA-DASLab/G-GGUF:IQ3_S"}}))

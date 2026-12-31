@@ -28,7 +28,7 @@ The first two are tuned for one model each, which is where Mantissa's fastest nu
 2. Mantissa reads the file's header alone, a few MB, and answers before any download: which engine runs it, how big it is, and what is missing when it can't run it.
 3. **Download and set up** fetches the files at the repository's current commit and checks them, writes the model's tokenizer and chat template from the GGUF, and adds the model to the Models page with a config of its own.
 
-A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or quant included, goes through that model's own setup instead. A Qwen3.8-Flash-Next file goes through the Qwen4 engine's setup as a model of its own: its own row and config, its own MTP drafter, and no pictures. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa adds a model the same way.
+A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or quant included, goes through that model's own setup instead. A Qwen3.8-Flash-Next file goes through the Qwen4 engine's setup as a model of its own: its own row and config, its own MTP drafter and image encoder. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa adds a model the same way.
 
 ## What runs
 
@@ -91,6 +91,8 @@ Qwen3.8-Flash-Next is a 48-layer mixture of 512 experts that runs on the Qwen4 e
 It isn't measured with the current engine yet: the tables of 2026-12-11 are in the [archive](../../bench/archive/other-figures.md#docsmodelsother-modelsmd). A question asked a second time runs faster, because the experts it routes are already in the VRAM and the RAM. The setup ranks the first start's experts by what its drafter measurement routed, and the PC learns the rest as you use it.
 
 Unsloth's UD-IQ2_XS runs too: 76 GB, with 39.4 GB of experts. A pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
+
+It reads pictures with its own image encoder, unsloth's `mmproj-F16.gguf` (0.9 GB), which the setup downloads with any quant of the model; `--no-vision` leaves it out. Run the setup again to add it to a model already set up. Not measured on a GPU yet.
 
 ## When a new model comes out
 
