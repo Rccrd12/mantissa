@@ -4,7 +4,8 @@
     tools/strata_tokenizer.py reads as qwen35's) is not known at the pinned commit - it loads as "qwen35";
   - the encoder's float32 sums on NVIDIA GPUs (ggml_vision_precision.py; compiled only into mantissa-vision: the engines'
     ggml is the same code as before);
-  - on the CPU, a layer's input is kept within FP16's range (f16_range below; compiled only into mantissa-vision too).
+  - on the CPU, a layer's input is kept within FP16's range (f16_range below; compiled only into mantissa-vision too);
+  - Inkling 2's image tower, which the pinned commit doesn't have (mtmd_inkling2v.py).
 Every edit is anchored on the pinned source and idempotent: a second run changes nothing, and an anchor that is
 missing (another llama.cpp) stops with the file it was looking in.
 
@@ -73,6 +74,9 @@ def main():
     f16_range(root)
     print(f"llama.cpp at {root}: the CPU's FP16 inputs kept in range (mantissa-vision's MANTISSA_VISION_F16_RANGE)")
     sys.path.insert(0, str(here))
+    import mtmd_inkling2v
+    print(f"llama.cpp at {root}: Inkling 2's image tower " +
+          ("added" if mtmd_inkling2v.patch(root, edit) else "there already"))
     import ggml_vision_precision
     ggml_vision_precision.main(root)
 
