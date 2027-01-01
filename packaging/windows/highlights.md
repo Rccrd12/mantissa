@@ -6,6 +6,7 @@
 - Models on llama.cpp draft too: Qwen3.5-9B writes almost three times as fast on an RTX 5070 Laptop with a DFlash 2 drafter
 - Long chats with Qwen4 and Mistral 5 Nano are saved on the SSD: after a restart they go on without being read again
 - Inkling 2 Mini and Qwen3.8-Flash-Next read pictures
+- Qwen4 no longer slips Chinese characters into answers in other languages
 - Point Mantissa at a folder of your own GGUFs: it lists every model, and says why one can't run
 - A benchmark in the app: the tokens your PC writes and reads in a second, saved as an image or as text
 - A clearer setup: what is missing, from the NVIDIA driver to half a download, and what to do
