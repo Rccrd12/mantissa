@@ -1028,6 +1028,21 @@ console.log(JSON.stringify(out));""")
         self.assertIs(got["shared"], True)
         self.assertIsNone(got.get("sharedNot"))
 
+    def test_block_cjk_is_on_unless_turned_off(self):
+        got = self.node("""
+let kept = {};
+globalThis.localStorage = {getItem: (k) => k in kept ? kept[k] : null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: noop};
+st.S.health = {model: "qwen4-35b-a3b"};
+const at = (v) => { kept = {["mantissa." + st.prefsKey()]: JSON.stringify(v)}; return st.loadPrefs().block_cjk; };
+const out = [at({}), at({prefs_v: 3, block_cjk: false}), at({block_cjk: false})];
+st.savePrefs({temperature: 0.5}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({block_cjk: false}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({temperature: 0.6}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({block_cjk: true}); out.push(st.loadPrefs().block_cjk);
+console.log(JSON.stringify(out));""")
+        # (an "off" stored up to 2.2.1 was the default then, saved with the rest: not a choice)
+        self.assertEqual(got, [True, True, True, True, False, False, True])
+
     def test_thinking_pill_covers_the_chosen_level_only(self):
         # the owner's phone: Low chosen, the fill spanned Off and Low.  Every model's levels, every level: the pill sits
         # on that level's segment alone

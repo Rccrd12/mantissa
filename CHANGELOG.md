@@ -65,6 +65,16 @@ another model.
 
 The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
 
+**Qwen4 35B A3B no longer slips Chinese characters into answers in other languages.** The switch that blocks Chinese,
+Japanese and Korean characters is now on by default. A chat with those characters, a picture, one of those languages by name
+or a translation keeps them. Over 12 questions in Italian no answer had a Chinese character, against 6 without the block, at
+the same speed. English words can still slip in. Settings › Chat defaults turns it off; an "off" from an earlier version
+isn't kept, because it was the default.
+- **UD-Q2_K_XL is unsloth's Dynamic v3.5 file.** It is closer to the larger UD-Q4_K_XL than the recommended GSQ-RCO IQ3_XXS,
+  and about 8% slower on code. The Models page says that its experts are in 3 and 4 bits. A copy of the file before it isn't
+  downloaded again.
+- **The README has the speed of more files** of Qwen4 and Mistral 5 Nano on the 8 GB laptop.
+
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
 up from a point close to the end. On an RTX 5070 Laptop 8 GB, a chat stopped by the loop guard goes on after 0.9 s where it
 took 11.0, reading 815 tokens again instead of 23,038.

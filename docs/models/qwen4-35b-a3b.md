@@ -118,6 +118,8 @@ With GSQ-RCO IQ3_XXS and a 4-bit KV cache (q4_0) in both engines, on 8,196 posit
 
 Gyro-M-fast, which writes faster, is further from UD-Q4_K_XL than IQ3_XXS: 0.243 in all, 0.142 against 0.129 on code, 0.223 against 0.120 on English and 0.407 against 0.239 on Italian. By perplexity, how well they guess the texts themselves, the two are closer ([MODELS.md](../MODELS.md)). The app's NVFP4 cache on the RTX 50 wasn't measured this time. [The measurement →](../../bench/kld.md)
 
+UD-Q2_K_XL is closer to UD-Q4_K_XL than IQ3_XXS on English, Italian and code, and about 8% slower on code ([measured apart, 2026-12-29 and 31](../MODELS.md#ud-q2_k_xl-or-gsq-rco-iq3_xxs-on-8-gb)).
+
 ### When the RAM is short
 
 GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The part in RAM is a cache that follows the conversation: an expert neither the GPU nor the RAM holds is read from the SSD into the slot of its layer's least recently used one, and an expert the GPU's adaptive tier evicts takes the RAM slot of the one it brings in. With part of the experts in RAM the GPU also takes a share of the missing ones over PCIe from the first answer.
@@ -207,7 +209,7 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 * **One machine measured.** The 8 GB laptop. Other cards, from 6 to 96 GB, haven't been measured with the current engine ([On other card sizes](#on-other-card-sizes)).
 * **Cards that hold the whole model.** From 24 GB llama.cpp was ahead on mixed prompts and at reading, with an earlier engine. Since then Mantissa has a path for a card that holds every expert, not measured against llama.cpp yet.
 * **RAM.** GSQ-RCO IQ3_XXS's experts take 11.3 GiB, UD-IQ4_XS's 16.2. With less free than that the engine reads part of them from the SSD and decodes slower. At 128K a 32 GB PC is tight once other apps hold a few GB, so the setup defaults to 64K.
-* **One quant measured here.** GSQ-RCO IQ3_XXS, the setup's choice on cards under 10 GB. The others run, with no speed from the current engine yet.
+* **One quant measured here.** GSQ-RCO IQ3_XXS, the setup's choice on cards under 10 GB. UD-Q2_K_XL is [compared with it](../MODELS.md#ud-q2_k_xl-or-gsq-rco-iq3_xxs-on-8-gb) on a few texts. The others run, with no speed from the current engine yet.
 * **Drafting measured on one laptop.** Auto, the MTP drafter and DFlash 2 are compared on the 8 GB laptop only; on other cards the setup measures DFlash 2 against the MTP drafter, and DFlash 2 drafts when it is at least 5% faster.
 * **The DFlash 2 drafter declares no license** on its model card. The setup shows where it comes from and asks before downloading it; `--no-dflash2` uses only the model's own MTP block.
 * **NVIDIA only.** CUDA from Volta (V100) on; there is no AMD or Apple path.

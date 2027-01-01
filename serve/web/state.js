@@ -205,7 +205,7 @@ export function setScheme(c) {
 // (the sampling: each model's own as its developer publishes it - SAMPLING_DEFAULTS, set by setFamily - until the
 // server's run config names its own: loadHealth)
 export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
-                         mcp: true, system: "", sys_default: false, block_cjk: false, auto_compact: true, web_search: false, zim: true,
+                         mcp: true, system: "", sys_default: false, block_cjk: true, auto_compact: true, web_search: false, zim: true,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // Fallback thinking levels by model family when /health does not report `thinking_levels` (older servers, or llama.cpp
@@ -366,6 +366,7 @@ export function loadPrefs(key = prefsKey()) {
     store.set(key, own);
   }
   const p = {...DEFAULTS, ...own};
+  if (!own.cjk_chosen) p.block_cjk = DEFAULTS.block_cjk;   // (off was the default up to 2.2.1, and stored: no choice)
   if (!THINKING.length) p.thinking = "none";
   else if (!THINKING.includes(p.thinking)) p.thinking = levelFor(p.thinking) || DEFAULTS.thinking;
   P = p;
@@ -374,7 +375,7 @@ export function loadPrefs(key = prefsKey()) {
 export function savePrefs(patch) {
   P = {...P, ...patch};
   const key = prefsKey();
-  store.set(key, {...(store.get(key, {}) || {}), ...patch, prefs_v: 3});
+  store.set(key, {...(store.get(key, {}) || {}), ...patch, ...("block_cjk" in patch ? {cjk_chosen: true} : {}), prefs_v: 3});
   emit();
 }
 // the model running: its id and its files (the label: "Qwen4-35B-A3B · unsloth UD-Q4_K_S") - another one is a model switch

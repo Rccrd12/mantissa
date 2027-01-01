@@ -3485,6 +3485,7 @@ class BlockCjk(unittest.TestCase):
         msgs, schemas, kw = openai_to_messages(body)
         ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 200, cjk=svc._cjk_on(body))
         self.prompt = tok.decode(ids)
+        body = {**body, "_blocked": kw.get("_blocked")}             # (as the server's own routes do)
         out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
         return out["choices"][0]["message"], engine.calls, engine, svc
 
@@ -3512,8 +3513,7 @@ class BlockCjk(unittest.TestCase):
     def test_before_the_first_load(self):
         """Mantissa for Windows starts with no model loaded (--start-unloaded): the engine's INFO logit_bias=1 comes with
         its start, so /health said no "block_cjk" until then - and the page, which read it once, hid the switch.  The
-        first request, which loads the model, still gets the note; the bans follow once the engine says it applies
-        them."""
+        bans follow once the engine says it applies them."""
         tok = CjkTok()
         engine = BudgetEngine(tok, "Hmm.", "Done.")
         info, engine.info = engine.info, {}
@@ -3529,28 +3529,32 @@ class BlockCjk(unittest.TestCase):
         engine.info = {}                                 # (an engine that does not apply a bias, once it runs)
         self.assertFalse(svc._cjk_on({"block_cjk": True}))
 
-    def test_the_model_is_told(self):
-        """Asked in Chinese, its thinking off, at temperature 0, the model began with a stray fragment once its CJK
-        tokens were banned (" Les Givral's 2025 ...") and went on from it: the system message now says it."""
-        zh = {"messages": [{"role": "user", "content": "你好"}]}
-        self.run_one("none", zh)
-        self.assertIn(S.CJK_NOTE, self.prompt)
-        self.run_one("none", {"messages": [{"role": "system", "content": "Be brief."},
-                                           {"role": "user", "content": [{"type": "text", "text": "こんにちは"}]}]})
-        self.assertIn("Be brief.\n\n" + S.CJK_NOTE, self.prompt)
-        self.run_one("none", {**zh, "block_cjk": False})
-        self.assertNotIn(S.CJK_NOTE, self.prompt)
-        self.run_one("none", zh, info={})                # (an engine that cannot ban them: not said either)
-        self.assertNotIn(S.CJK_NOTE, self.prompt)
+    def test_a_chat_about_those_languages_keeps_them(self):
+        """On by itself in the app, the block lets go of a conversation that has to do with Chinese, Japanese or Korean:
+        otherwise a translation or a lesson would come out without its characters."""
+        user = lambda c: [{"role": "user", "content": c}]  # noqa: E731
+        for text in ("Hi", "Come si cucina la pasta al dente?", "Ça va? Où êtes-vous — “ici” …", "Un locale in cucina, core business",
+                     "Explain this programming language", "Привет, как дела?"):
+            _, calls, _, _ = self.run_one("high", {"messages": user(text)})
+            self.assertEqual(calls[0]["logit_bias"].get(0xE4), -100.0, text)
+        for msgs in (user("你好"), user("Che vuol dire 电?"), user([{"type": "text", "text": "こんにちは"}]), user("안녕"),
+                     user("Come si dice gatto in giapponese?"), user("Écris-le en chinois"), user("Как это по-китайски?"),
+                     user("Say hello in ten languages"), user("Traduci questo testo"),
+                     [{"role": "system", "content": "Always answer in Korean."}, *user("Hi")],
+                     [*user("Hi"), {"role": "assistant", "content": "Hello."}, *user("Now in Japanese")]):
+            _, calls, _, _ = self.run_one("high", {"messages": msgs})
+            self.assertNotIn("logit_bias", calls[0], msgs)
 
-    def test_not_told_in_other_languages(self):
-        """Told it in every chat, Qwen4 with its thinking off answered half of the Italian questions in English: the
-        note goes only to a conversation whose user wrote CJK (the bans themselves stay on)."""
-        for text in ("Hi", "Come si cucina la pasta al dente?", "Ça va? Ünïcödé — “quotes” …"):
-            self.run_one("none", {"messages": [{"role": "user", "content": text}]})
-            self.assertNotIn(S.CJK_NOTE, self.prompt, text)
-        self.assertFalse(S.writes_cjk([{"role": "assistant", "content": "你好"}, {"role": "user", "content": "ciao"}]))
-        self.assertTrue(S.writes_cjk([{"role": "user", "content": "ciao"}, {"role": "user", "content": "안녕"}]))
+    def test_what_makes_a_chat_about_them(self):
+        ciao = {"role": "user", "content": "ciao"}
+        self.assertFalse(S.about_cjk([ciao, {"role": "assistant", "content": "un consumo reale异常"}, ciao]))   # (its own slip)
+        self.assertFalse(S.about_cjk([ciao, {"role": "tool", "content": "Popular in Japan"}]))
+        self.assertTrue(S.about_cjk([ciao, {"role": "tool", "content": "# 设置"}]))                              # (a file it goes on with)
+        self.assertTrue(S.about_cjk([{"role": "user", "content": [{"type": "text", "text": "che c'è scritto?"}, {"type": "image"}]}]))
+        for b in ("、", "ㄅ", "ᄀ", "가", "힣", "豈", "Ａ", "𠀀", "㐀"):                # (the same characters as cjk_bytes)
+            self.assertTrue(S.CJK_CHAR.search(b) and S.cjk_bytes(b.encode()), b)
+        for b in ("à", "—", "…", "€", "😀", "Ж", "ℝ"):
+            self.assertFalse(S.CJK_CHAR.search(b) or S.cjk_bytes(b.encode()), b)
 
 
 class ReportFactsTests(unittest.TestCase):

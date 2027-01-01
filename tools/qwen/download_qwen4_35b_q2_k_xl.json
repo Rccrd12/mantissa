@@ -1,10 +1,10 @@
 {
- "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in unsloth's UD-Q2_K_XL GGUF, on the `mantissa` engine's Qwen path like UD-Q4_K_S (download_qwen4_35b.json, which says how). Shard 1 is the weights with the MTP block at blk.40; shard 2 is the IQ4_NL n-gram table every quant shares (sha256 419b9385..., the same file as UD-Q4_K_S's, hard-linked when one is already here). The routed experts' tensors by type: IQ3_XXS 80 / IQ3_S 24 / IQ4_XS 16 / Q4_K 3 (12.4 GiB). Built by tools/hf_quant.py from the Hugging Face API at the revision below, each sha256 the file's LFS oid; the header was read there (no type without a GPU kernel). Run end to end on the GPU runner (RTX 5060 8 GB, 63 GB RAM, setup, --bench and a chat through the server): 51.1 tok/s decode, 903 / 1831 tok/s prefill. Not yet measured on a 16 / 32 GB PC. Pictures: \"vision\" below.",
+ "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in unsloth's UD-Q2_K_XL GGUF, on the `mantissa` engine's Qwen path like UD-Q4_K_S (download_qwen4_35b.json, which says how). Shard 1 is the weights with the MTP block at blk.40; shard 2 is the IQ4_NL n-gram table every quant shares (sha256 419b9385..., the same file as UD-Q4_K_S's, hard-linked when one is already here). The routed experts' tensors by type: IQ3_XXS 80 / IQ3_S 24 / IQ4_XS 16 / Q4_K 3 (12.4 GiB). Built by tools/hf_quant.py from the Hugging Face API at the revision below, each sha256 the file's LFS oid; the header was read there (no type without a GPU kernel). unsloth's Dynamic v3.5 file, published on 2026-12-28 under the same name and size as the one before (\"also_sha256\"). Measured on an RTX 5070 Laptop 8 GB with 32 GB of RAM on 2026-12-29 and 31 against GSQ-RCO IQ3_XXS: docs/MODELS.md. Pictures: \"vision\" below.",
  "name": "Qwen4-35B-A3B-UD-Q2_K_XL",
  "model": "Qwen4-35B-A3B",
  "quant": "UD-Q2_K_XL",
  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
- "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+ "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
  "folder": "UD-Q2_K_XL",
  "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
  "about": "UD-Q2_K_XL experts (IQ3_XXS / IQ3_S / IQ4_XS), n-gram table IQ4_NL; 35B parameters, 8 of 256 experts a token",
@@ -13,11 +13,17 @@
  "files": {
   "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
    16161538144,
-   "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+   "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70"
   ],
   "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
    11520258240,
    "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ]
+ },
+ "also_sha256": {
+  "_": "The file unsloth published before Dynamic v3.5: the same tensor types and size, other weights. A copy already on the user's PC is taken as it is.",
+  "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+   "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
   ]
  },
  "ngram": "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf",

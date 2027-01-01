@@ -697,6 +697,12 @@ class OtherQuantsTest(unittest.TestCase):
                 gem = [m for m in self.cat(ccs=(86,)) if m["id"] == "gemma-4-26b-a4b"]
             self.assertTrue(gem[0]["installed"])
 
+    def test_a_line_beside_a_name_that_misleads(self):
+        """UD-Q2_K_XL's experts are in 3 and 4 bits: its row says so, the others' rows say nothing."""
+        said = {m["id"]: m["note"] for m in self.cat() if m["note"]}
+        self.assertEqual(said, model_pull.Q.QWEN4_NOTES)
+        self.assertEqual(list(said), ["qwen4-35b-q2_k_xl"])
+
     def test_gemma4_as_the_setup_has_it(self):
         sys.path.insert(0, str(model_pull.ROOT))
         import mantissa

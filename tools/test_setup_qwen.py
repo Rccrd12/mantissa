@@ -269,8 +269,10 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
+Q2 = "qwen4-35b-q2_k_xl"        # unsloth's UD-Q2_K_XL in Dynamic v3.5: tested on its own (test_q2_k_xl)
 GYRO = ("qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast")   # AgentionAI's: tested on their own (test_gyro)
-NOT_RUN = tuple(k for k in Q.QWEN4_QUANTS if k in Q.QWEN4_NOT_RUN)   # ISTA-DASLab's and AgentionAI's other files: tested on their own (test_not_run)
+GSQ_Q4 = "qwen4-35b-gsq-q4_k_s"   # ISTA-DASLab's largest: run, not recommended
+OTHERS = tuple(k for k in Q.QWEN4_QUANTS if k in Q.QWEN4_NOT_RUN or k == GSQ_Q4)   # ISTA-DASLab's and AgentionAI's other files: tested on their own (test_the_other_files)
 Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
 SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
          "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
@@ -551,7 +553,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *GYRO, *NOT_RUN, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *GYRO, *OTHERS, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -582,7 +584,7 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         # unsloth's eight, its seven smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones and unsloth's
         # UD-Q5_K_M, whose shard 2 is the table under their own names
-        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + len(GYRO) + len(NOT_RUN) + 2)
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + len(GYRO) + len(OTHERS) + 2)
         self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
@@ -607,6 +609,19 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
         self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
+    def test_q2_k_xl(self):
+        """unsloth's UD-Q2_K_XL: the Dynamic v3.5 file, the one measured; the file published before it named too.  Offered,
+        never recommended."""
+        m = mantissa.qwen_entry(Q2)
+        s1, s2 = m["files"]
+        old = json.loads(mantissa.QWEN_UNSLOTH[Q2][1].read_text(encoding="utf-8"))["also_sha256"][s1]
+        self.assertEqual((m["revision"], m["files"][s1], m["experts_gib"]),
+                         ("e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda", 16161538144, 12.4))
+        self.assertIn("ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70", m["sha256"][s1])
+        self.assertEqual(old, ["f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"])
+        self.assertEqual((m["ngram"], m["sha256"][s2]), (s2, NGRAM_SHA))
+        self.assertIn(Q2, Q.QWEN4_NOT_RECOMMENDED)
+
     def test_gyro(self):
         """AgentionAI's Gyro GGUFs: one file without the n-gram table, kept as shard 1 under the other quants' naming,
         shard 2 unsloth's table; offered, never recommended (not measured on every PC)."""
@@ -629,22 +644,22 @@ class Qwen4Quants(unittest.TestCase):
             self.assertIn(f"Qwen4-35B-A3B-{quant}-noPLE.gguf", mantissa.search_form(self.d / s1, m)["names"])
             self.assertEqual(mantissa.qwen_vision_model(key)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
-    def test_not_run(self):
+    def test_the_other_files(self):
         """ISTA-DASLab's other GSQ-RCO files and AgentionAI's other Gyro ones: shard 1 theirs, shard 2 unsloth's n-gram
-        table; offered, never recommended, "not tested" on the Models page."""
-        self.assertEqual(len(NOT_RUN), 9)
-        for key in NOT_RUN:
+        table; offered, never recommended, "not tested" on the Models page but the one that was run."""
+        self.assertEqual(len(OTHERS), 9)
+        for key in OTHERS:
             quant = Q.QWEN4_QUANTS[key]
             gyro = quant.startswith("Gyro")
             self.assertEqual(Q.resolve(f"qwen4-35b-a3b-{quant.lower()}"), ("qwen", key))
             self.assertEqual(Q.shown("qwen", key), f"Qwen4-35B-A3B · {'AgentionAI' if gyro else 'ISTA-DASLab'} {quant}")
             self.assertIn(key, Q.QWEN4_NOT_RECOMMENDED)
-            self.assertIn(("qwen", key), Q.NOT_TESTED)
+            self.assertEqual(("qwen", key) in Q.NOT_TESTED, key != GSQ_Q4)
             m = mantissa.qwen_entry(key)
             s1, s2 = m["files"]
             self.assertEqual((m["ngram"], m["files"][s2], m["sha256"][s2]), (s2, 11520258240, NGRAM_SHA))
             self.assertRegex(m["sha256"][s1], r"^[0-9a-f]{64}$")
-            self.assertEqual(len({m["sha256"][next(iter(m["files"]))] for m in map(mantissa.qwen_entry, NOT_RUN)}), 9)
+            self.assertEqual(len({m["sha256"][next(iter(m["files"]))] for m in map(mantissa.qwen_entry, OTHERS)}), 9)
             self.assertLess(m["experts_gib"], m["files"][s1] / 2**30)
             theirs = "agentionai/Qwen4-35B-A3B-Gyro-GGUF" if gyro else "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
             name = f"Qwen4-35B-A3B-{quant}-noPLE.gguf" if gyro else f"Qwen4-35B-A3B-{quant}-00001-of-00002.gguf"

@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.request
 import uuid
 import socketserver
@@ -852,40 +853,41 @@ def cjk_token_ids(tok) -> list[int]:
     return out
 
 
-CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
-            "one of those languages, answer in English.")
+# the characters cjk_bytes knows, in text
+CJK_CHAR = re.compile(r"[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7ff\uf900-\ufaff\uff00-\uff7f\U00020000-\U0003ffff]")
+# the languages and their countries by name, their scripts, and what may ask for any language (a translation, a list of
+# them), in the languages Mantissa's users write most: matched on lower-case text without accents
+CJK_NAMED = re.compile(
+    r"\b(?:chin(?:a|e|o|os|as|es|ese|esa|esas|ois\w*|esisch\w*|ees\w*|sk\w*)|cin(?:a|ese|esi|ce)|giappon\w*|japon\w*|japan\w*|"
+    r"core(?:a|e|an[oaie]s?|en\w*|ce)|kore\w*|mandarin\w*|canton(?:es|ese|ais)|kanji|hanzi|hanja|kana|hiragana|katakana|furigana|"
+    r"romaji|hangul|pinyin|cjk|ideogra\w*|lingue|languages|langues|sprachen|idiomas|linguas|multilin\w*|translat\w*|tradu\w*|"
+    r"ubersetz\w*|i18n|unicode)\b|кита[ий]|япон|коре[ия]|перев[ео]д")
 
 
-def writes_cjk(messages: list) -> bool:
-    """Whether a user message holds a Chinese, Japanese or Korean character: CJK_NOTE goes only to those
-    conversations.  Told it in every chat, Qwen4 with its thinking off answered about half of the Italian questions
-    entirely in English ("I must respond in English per..."): 11-13 of 24 with block_cjk, 0 of 24 without."""
+def about_cjk(messages: list) -> bool:
+    """Whether a conversation has to do with Chinese, Japanese or Korean, so that "block_cjk" leaves it alone: a
+    character of theirs in what the user, the system message or a tool wrote (not in the answers: the model's own slips
+    are there), one of the languages named by the user or the system message (CJK_NAMED), or a picture, which may show
+    them."""
     for m in messages:
-        if m.get("role") != "user":
+        role, c = m.get("role"), m.get("content")
+        if role == "assistant":
             continue
-        c = m.get("content")
-        parts = [c] if isinstance(c, str) else [p.get("text") for p in c if isinstance(p, dict)] \
-            if isinstance(c, list) else []
-        if any(isinstance(t, str) and cjk_bytes(t.encode("utf-8")) for t in parts):
-            return True
+        for p in [c] if isinstance(c, str) else c if isinstance(c, list) else ():
+            t = p.get("text") if isinstance(p, dict) else p
+            if isinstance(p, dict) and re.search("image|video", str(p.get("type"))):
+                return True
+            if not isinstance(t, str):
+                continue
+            if CJK_CHAR.search(t):
+                return True
+            if role != "tool":
+                low = t.lower()
+                if not low.isascii():
+                    low = "".join(x for x in unicodedata.normalize("NFD", low) if not unicodedata.combining(x))
+                if CJK_NAMED.search(low):
+                    return True
     return False
-
-
-def with_cjk_note(messages: list) -> list:
-    """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
-    in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
-    fragment it then goes on from (" Les Givral's 2025 ...")."""
-    if messages and messages[0].get("role") in ("system", "developer"):
-        first = dict(messages[0])
-        c = first.get("content")
-        if isinstance(c, str):
-            first["content"] = (c.rstrip() + "\n\n" + CJK_NOTE) if c.strip() else CJK_NOTE
-        elif isinstance(c, list):
-            first["content"] = [*c, {"type": "text", "text": "\n\n" + CJK_NOTE}]
-        else:
-            first["content"] = CJK_NOTE
-        return [first, *messages[1:]]
-    return [{"role": "system", "content": CJK_NOTE}, *messages]
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -5391,11 +5393,10 @@ class Service:
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
-        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix).
+        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix).  With "block_cjk" (`cjk`) a
+        conversation about those languages keeps them (kwargs["_blocked"]["_cjk"], about_cjk).
         "_call_now", a tool's name: the same as "_force_tool" in the middle of a turn, after its tools ran (_tool_loop):
         the prompt so far stays word for word as the engine read it, the thinking level too."""
-        if cjk and writes_cjk(messages):            # (block_cjk, asked in CJK: the model told, so the bans don't
-            messages = with_cjk_note(messages)      #  surprise it; elsewhere the note made it answer in English)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -5445,6 +5446,8 @@ class Service:
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
+        if cjk and about_cjk(asked):
+            given["_blocked"] = {**(given["_blocked"] or {}), "_cjk": True}
         suffix = (lambda prompt: self._shut_thinking(prompt) + prefill) if now else prefill
         ids = self._as_written(self.render_ids(messages, tools, kwargs, suffix))   # (Qwen3.x: the model's own ids)
         given["_start"] = self._note_start(messages, tools, kwargs, ids)
@@ -5959,8 +5962,8 @@ class Service:
     def _cjk_on(self, sampling) -> bool:
         """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
         where the engine applies it (cjk_supported).  With the model not loaded yet (--start-unloaded, Mantissa for
-        Windows) the engine has not said so: this request loads it, and its prompt is made before that - the note goes
-        with it, and the bans follow in run() once the engine has started and said it applies them."""
+        Windows) the engine has not said so: this request loads it, and the bans follow in run() once the engine has
+        started and said it applies them.  prepare() leaves a conversation about those languages alone (about_cjk)."""
         own = (sampling or {}).get("block_cjk")
         on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
         return bool(on) and (self.cjk_supported() or self.standby is not None)
@@ -6316,6 +6319,7 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        cjk_free = blocked.pop("_cjk", False)       # a conversation about Chinese, Japanese or Korean: no "block_cjk"
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
@@ -6443,7 +6447,7 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
-                if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
+                if (sampling or {}).get("block_cjk") is True and not cjk_free and self.cjk_supported():
                     sampling = self.with_cjk_block(sampling, in_think)
                 # response_format json_object / json_schema with no reasoning first: the answer is JSON from its first
                 # token, where DFlash 2 drafts best (the engine reads it with Drafting Auto only)
