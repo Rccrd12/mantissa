@@ -97,23 +97,21 @@ Measured on 2026-12-27 with 2.2.0's engines, but for Inkling 2 Mini, on 2026-12-
 
 ### Other files of Qwen4 and Mistral 5 Nano
 
-Mantissa alone, on the same laptop, with the MTP drafter. A bigger file is mostly slower and takes more RAM. For Qwen4 at a 128K context, in tok/s, **the file** / GSQ-RCO IQ3_XXS on the same day:
+Mantissa alone, on the same laptop. A bigger file is mostly slower and takes more RAM. Six files of Qwen4-35B-A3B, in tok/s:
 
-| Qwen4-35B-A3B file | Its experts, in RAM | Writing code | Writing Italian |
-|---|---:|---:|---:|
-| Gyro-M-fast ¹ | 8.0 GiB | **179** / 152 | **105** / 95 |
-| UD-IQ2_XS ² | 9.5 GiB | **138** / 132 | **84** / 83 |
-| UD-Q2_K_XL ² | 12.4 GiB | **121** / 132 | **81** / 83 |
-| GSQ-RCO Q4_K_S ³ | 15.8 GiB | **121** / 154 | **84** / 92 |
-| UD-IQ4_XS ⁴ | 16.2 GiB | **107** / – | **76** / – |
-| UD-Q4_K_XL ⁴ | 19.9 GiB | **90** / – | **69** / – |
+| File | Writing code | Writing Italian | Chat | Writing after a long prompt | Reading that prompt | Its experts, in RAM | Least RAM left free |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gyro-M-fast | **176** | **106** | **118** | **175** | **2,609** | 8.0 GiB | 6.3 GiB |
+| UD-IQ2_XS | 153 | 93 | 106 | 127 | 2,534 | 9.5 GiB | 5.3 GiB |
+| GSQ-RCO IQ3_XXS, the setup's choice | 150 | 94 | 102 | 129 | 2,317 | 11.3 GiB | 3.3 GiB |
+| UD-Q2_K_XL | 134 | 89 | 102 | 118 | 2,545 | 12.4 GiB | 3.2 GiB |
+| GSQ-RCO Q4_K_S | 125 | 85 | 94 | 112 | 1,978 | 15.8 GiB | 1.0 GiB |
+| UD-Q4_K_XL | 110 | 77 | 78 | 90 | 1,888 | 19.9 GiB | almost none |
 
-These are four days and three engines, and IQ3_XXS itself moved from 132 to 154 on code. So compare a file with the IQ3_XXS beside it, not with the other rows:
+Measured on 2027-01-01 with 2.2.2's engine, the files taking turns: a 128K context, the MTP drafter, greedy answers of 600 tokens without thinking, medians of 3 runs. The long prompt is about 6,000 tokens. A few small programs were open.
 
-1. 2026-12-27, 2.2.0, answers of 600 tokens, median of 3 runs.
-2. 2026-12-29, a build just after 2.2.1, answers of 300 tokens, median of 3. UD-IQ2_XS is unsloth's newer Dynamic v3.5 file, not yet the one on the Models page.
-3. 2026-12-31, 2.2.1, answers of 300 tokens, median of 3. This file leaves 2.5 GiB of RAM free, and almost none with 3 GiB more of programs open: IQ3_XXS is the choice with 32 GB.
-4. 2026-12-28, 2.2.0, answers of 500 tokens, mean of 5, without IQ3_XXS. A browser and a few programs were open, and UD-Q4_K_XL left between 0.6 and 1.8 GiB of RAM free.
+* **With 32 GB of RAM, the two 4-bit files leave little or nothing for other programs.** They are for a PC with more RAM.
+* **UD-IQ2_XS here is unsloth's newer Dynamic v3.5 file**, not yet the one on the Models page.
 
 The three files of Mistral 5 Nano ran on the same evening with the same engine and settings, so their rows compare with each other:
 

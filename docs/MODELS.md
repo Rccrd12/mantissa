@@ -108,7 +108,8 @@ settings and the MTP drafter. Despite its name UD-Q2_K_XL's experts are in 3 and
 UD-Q2_K_XL is closer to the larger quant on all three texts, most of all on code. The reference is unsloth's too, which may
 favour it a little. Over the 12 questions the two write at the same speed, within the error (-1.6%, from -6.0 to +3.0). On
 code it is about 8% slower. Its reasoning was about 10% longer, within the error too (from -6 to +31%). It isn't measured with
-16 GB of RAM or on a 6 GB card.
+16 GB of RAM or on a 6 GB card. With 2.2.2, in one session, it writes code at 134 tok/s against 150
+([all six](../README.md#other-files-of-qwen4-and-mistral-5-nano)).
 
 #### GSQ-RCO Q4_K_S on 8 GB
 
@@ -123,7 +124,9 @@ Its answers weren't compared.
 | Least RAM free, idle PC | 6.0 GiB | 2.5 GiB |
 | Least RAM free, 3 GiB more held by other programs | 2.5 GiB | 0.15 GiB |
 
-The engine read no experts from the SSD, even with the RAM full. How the other programs run then wasn't measured.
+The engine read no experts from the SSD, even with the RAM full. How the other programs run then wasn't measured. With
+2.2.2, in one session, it writes code at 125 tok/s against 150
+([all six](../README.md#other-files-of-qwen4-and-mistral-5-nano)).
 
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too, more slowly. On 4 GB none starts, whatever the quant: the engine's own weights
