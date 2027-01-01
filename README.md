@@ -95,6 +95,36 @@ Measured on 2026-12-27 with 2.2.0's engines, but for Inkling 2 Mini, on 2026-12-
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 128K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 131 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60; they read that prompt at 2,653 and 1,255 tok/s"></a></p>
 
+### Other files of Qwen4 and Mistral 5 Nano
+
+Mantissa alone, on the same laptop. A bigger file is mostly slower and takes more RAM. Six files of Qwen4-35B-A3B, in tok/s:
+
+| File | Writing code | Writing Italian | Chat | Writing after a long prompt | Reading that prompt | Its experts, in RAM | Least RAM left free |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gyro-M-fast | **176** | **106** | **118** | **175** | **2,609** | 8.0 GiB | 6.3 GiB |
+| UD-IQ2_XS | 153 | 93 | 106 | 127 | 2,534 | 9.5 GiB | 5.3 GiB |
+| GSQ-RCO IQ3_XXS, the setup's choice | 150 | 94 | 102 | 129 | 2,317 | 11.3 GiB | 3.3 GiB |
+| UD-Q2_K_XL | 134 | 89 | 102 | 118 | 2,545 | 12.4 GiB | 3.2 GiB |
+| GSQ-RCO Q4_K_S | 125 | 85 | 94 | 112 | 1,978 | 15.8 GiB | 1.0 GiB |
+| UD-Q4_K_XL | 110 | 77 | 78 | 90 | 1,888 | 19.9 GiB | almost none |
+
+Measured on 2027-01-01 with 2.2.2's engine, the files taking turns: a 128K context, the MTP drafter, greedy answers of 600 tokens without thinking, medians of 3 runs. The long prompt is about 6,000 tokens. A few small programs were open.
+
+* **With 32 GB of RAM, the two 4-bit files leave little or nothing for other programs.** They are for a PC with more RAM.
+* **UD-IQ2_XS here is unsloth's newer Dynamic v3.5 file**, not yet the one on the Models page.
+
+The three files of Mistral 5 Nano ran on the same evening with the same engine and settings, so their rows compare with each other:
+
+| Mistral 5 Nano 95B-A7B file | Size | Short questions | Writing after a 64K text | Reading that text |
+|---|---:|---:|---:|---:|
+| Gyro-S | 23.2 GB | **93** | **78** | **1,970** |
+| UD-IQ2_XXS | 26.8 GB | **93** | **83** | **1,988** |
+| GSQ-RCO IQ2_XXS | 28.1 GB | **95** | **85** | **2,013** |
+
+2026-12-29, an engine between 2.2.1 and 2.2.2, a 64K context, temperature 0.7, one run. The short questions are 84, with answers of about 210 tokens, thinking included. The long text is a novel in Italian, with seven questions on it. The table at the top has GSQ-RCO IQ2_XXS at 83: there the prompt has the app's instructions and tools, and the answers are longer.
+
+GSQ-RCO IQ3_XXS, 37.0 GB, is more precise and doesn't fit in the RAM, so part of it is read from the SSD at every token. On 2026-12-31, with 2.2.2's engine, it wrote at **56 tok/s** over 12 questions with Drafting off, and at 50 with it on. With Drafting off too, over 6 questions, Gyro-S wrote at 80 and GSQ-RCO IQ2_XXS at 85.
+
 Only this laptop is measured with the current engines. Speeds from other cards and earlier engines are in the [archive](bench/archive/README.md).
 
 ## Quality
@@ -181,6 +211,8 @@ The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com
 The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
 
 Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT).
+
+Keeping what a long chat has read on the SSD is an idea of [nimblechonk](https://github.com/hamb1y/nimblechonk) by hamb1y (MIT); no code of it is used.
 
 Models without an engine of Mantissa's run on [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT), its official release unchanged.
 

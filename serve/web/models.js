@@ -442,7 +442,7 @@ function tuneOrResult(m) {
 // the last tuning's result (GET /api/models' "tuned": setup.calibrate_config's record), in a dialog: shown once by itself
 // after a tuning ends, then from Tune for this PC and the Engine settings
 const pct = (g) => `${g >= 1 ? "+" : "−"}${fmt(Math.abs((g - 1) * 100), 1)}%`;
-const DRAFTERS = {dflash2: "DFlash 2", mtp: "MTP", auto: "Auto", none: "off"};
+const DRAFTERS = {dflash2: "DFlash 2", dflash: "DFlash", mtp: "MTP", auto: "Auto", none: "off"};
 const tunedValue = (v) => (v === null || v === undefined ? "default" : v === "0" ? "off" : esc(DRAFTERS[v] || v));
 // the drafter a tuning switched to (installer.tuned.changed's "drafting"), or null
 const tunedDrafter = (t) => ((t && t.changed) || []).find((c) => c.flag === "drafting") || null;
@@ -675,7 +675,8 @@ function fieldsOf(m, d) {
 const LLAMA_KV = [{id: "fp16", label: "FP16", title: "Exact, the largest"}, {id: "q8_0", label: "Q8_0", title: "About half the size"},
                   {id: "q4_0", label: "Q4_0", title: "The smallest"}];
 function llamaFields(m, d, s, ch, gpus) {
-  const free = d.images ? "256" : "1024";              // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder)
+  // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder or a DFlash drafter)
+  const free = d.images || d.draft === "dflash" ? "256" : "1024";
   const num = ({label, k, flag, hint, ph, unit}) => html`<${Row} label=${label} flag=${flag} changed=${ch(k)} hint=${hint}
       warn=${whole(d[k]) ? null : "A whole number, or empty."}>
       <${Num} label=${label} value=${d[k]} ph=${ph} unit=${unit} on=${(v) => setDraft({[k]: v})}/><//>`;
@@ -683,9 +684,9 @@ function llamaFields(m, d, s, ch, gpus) {
     {label: "Model", rows: [contextRow(m, d, ch, {}, ["kv"]),
       m.choices.images ? html`<${Row} label="Images" flag="vision" changed=${ch("images")} hint="Lets the model read images.">
         <${Switch} label="Images" on=${d.images} onChange=${(v) => setDraft({images: v})}/><//>` : null,
-      m.choices.draft.includes("mtp") ? html`<${Row} label="Drafting" flag="--spec-type" changed=${ch("draft")}
+      m.choices.draft.length ? html`<${Row} label="Drafting" flag="--spec-type" changed=${ch("draft")}
         hint="Guesses the next words. Helps most when the whole model fits in VRAM.">
-        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+        <${Seg} label="Drafting" value=${d.draft} options=${m.choices.draft.map((id) => ({id, label: id === "none" ? "Off" : DRAFTERS[id]}))}
           onChange=${(v) => setDraft({draft: v})}/><//>` : null].filter(Boolean)},
     {label: "GPUs and memory", rows: [gpus,
       num({label: "VRAM kept free", k: "reserve_mib", flag: "--fit-target", ph: free, unit: "MiB", hint: `For other programs. Empty: ${free} MiB.`}),
@@ -763,7 +764,7 @@ function ik2Fields(m, d, s, ch, gpus) {
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Lets the model read images."
-          : "This model was set up without its image encoder (a \"vision\" entry in its config)."}>
+          : "Set up without images. Run the setup again to add them."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
@@ -1197,12 +1198,13 @@ function watchPull() {
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
         const fromMatch = MS.from && MS.from.v && MS.from.v.source === out.pull.model;
         const c = MS.cat.models.find((x) => x.id === out.pull.model);
+        const its = !fromMatch && ((MS.data && MS.data.models) || []).find((x) => x.key === out.pull.model);   // (a drafter added to it)
         const added = fromMatch ? MS.from.v.name : c ? c.name.includes(c.quant) ? c.name : `${c.name} ${c.quant}` : out.pull.model;
         if (fromMatch) {
           MS.from = null;
           MS.add = false;
         }
-        toast("success", "Download finished", `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
+        toast("success", "Download finished", its ? `${its.shown || its.model} can draft with its MTP now.` : `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
         await loadModels();
         loadCatalog();
         return;
@@ -1283,9 +1285,11 @@ async function browseFrom() {
   emit();
 }
 
-async function addFrom(v) {
+const addFrom = (v) => addSource({source: v.source});
+export const addDrafter = (source) => addSource({source, options: {draft: "mtp"}});   // (to a model set up without one)
+async function addSource(body) {
   try {
-    const out = await api("api/models/add", {method: "POST", body: {source: v.source}});
+    const out = await api("api/models/add", {method: "POST", body});
     MS.cat = MS.cat || {models: []};
     MS.cat.pull = out.pull;
   } catch (e) {
@@ -1488,7 +1492,7 @@ const columns = () => ["Quant", "Draft", "Images", "Context", "Size", ...((MS.da
 function ModelGroup({g, open}) {
   const m = g.head, r = MS.restart, P = MS.cat && MS.cat.pull;
   // (closed, a download of one of its quants still shows, on its line)
-  const dl = !open && pulling(P) && g.items.some((x) => x.c && x.c.id === P.model) ? html`<span class="pill pill--info" role="status">
+  const dl = !open && pulling(P) && g.items.some((x) => (x.c ? x.c.id : x.add) === P.model) ? html`<span class="pill pill--info" role="status">
       <i class="status__dot is-pulse"></i>Downloading${pullPct(P) != null ? ` ${Math.round(pullPct(P))}%` : "…"}</span>` : null;
   const cell = (k, v, title) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title}><i class="mdl-k">${k} </i>${v}</span>`;
   if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;
@@ -1506,7 +1510,7 @@ function ModelGroup({g, open}) {
   // (its line says how it is set, not what is being picked in its body)
   const it = pickOf(g).base, own = {...it, draft: m.choices.draft, parts: m.parts}, gpu = gpuCell(s);
   const cells = {Quant: [it.name, it.by ? `by ${it.by}` : m.source || undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : noDraft(m.family, m.model)],
-                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : noImages(m.family, m.model)], Context: [ctxfmt(s.context)],
+                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : noImages(m.family, m.model, m.choices.text_only)], Context: [ctxfmt(s.context)],
                  Size: [html`<${Mn} v=${weigh(own, s.draft, s.images).total || null} d=${1} unit="GB"/>`, "The model with its drafter and images as set"], GPU: [gpu.shown, gpu.title]};
   const pill = (tone, word, pulse) => html`<span class=${`pill pill--${tone}`} role="status"><i class=${`status__dot${pulse ? " is-pulse" : ""}`}></i>${word}</span>`;
   const state = stopping ? pill("warn", "Stopping…", true) : loading ? pill("info", "Loading…", true)

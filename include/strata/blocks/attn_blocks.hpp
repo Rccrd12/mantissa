@@ -98,10 +98,12 @@ using MlaAttention = std::function<bool(const float* qlat, const float* qrope, f
 
 /// What a pass has ready for its MLA layers (each null: the layer computes it).  angles: mla_angles' table for the pass's
 /// tokens, [T][head_rope / 2] pairs of doubles, for layers of one head_rope and base; with it the layer's small kernels run
-/// in two launches instead of seven, with the same bits.  normed: x after the attention's norm.
+/// in two launches instead of seven, with the same bits.  normed: x after the attention's norm; normed8, for up to 8 tokens:
+/// its Q8_1 copy (kernels/q8_1.cuh).
 struct MlaPass {
     const void* angles = nullptr;
     const float* normed = nullptr;
+    const void* normed8 = nullptr;
 };
 void mla_angles(const core::AttnSpec& a, void* angles, int T, int pos0, const int* d_pos, Stream s);
 

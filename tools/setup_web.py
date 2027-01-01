@@ -698,7 +698,7 @@ def added_model(v: dict, q: dict) -> dict:
         want = int(q.get("add_context") or contexts[0]["value"])
         context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
     local = bool(v.get("path"))
-    extra = float(same.get("extra_gb") or 0) if same else 0.0    # (what comes with it: a drafter, an image encoder)
+    extra = float((same or v).get("extra_gb" if same else "drafter_gb") or 0)   # (what comes with it: a drafter, an image encoder)
     size = float(v.get("size_gb") or 0) + (0 if local else extra)
     pc = q.get("pc") or {}
     short = pc and v.get("experts_gib") and pc_fit.warning(v["family"], float(v.get("size_gb") or 0), pc["ram_gib"], pc["vram_gb"], v["experts_gib"])
@@ -1038,7 +1038,7 @@ def demo_body(fast: float = 1.0):
                                 "memory": [f"{v} for its memory" for _, v in sizes]} for q, gb, note, about in rows],
                     "quant": 0, "contexts": ctx([k for k, _ in sizes], "64K"), "context": 2},
                    {"id": "ik2", "label": "Inkling 2 Mini", "note": None, "measure": False,
-                    "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in "
+                    "about": "The smaller one: a smaller download, reads pictures. On a 24 GB card all of it fits in "
                              "VRAM and it is very fast; on a smaller one its experts sit in RAM.",
                     "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": 17.6, "need_gb": 18.6,
                                 "sub": "Inkling-2-Mini", "note": None, "about": "", "memory": None}],

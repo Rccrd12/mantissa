@@ -84,7 +84,8 @@ MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" els
 EXTRAS = {"gemma4": {"mtp": (0.46, "gemma-4-26B-A4B-it/mtp-gemma-4-26B-A4B-it.gguf"),
                      "images": (1.19, "gemma-4-26B-A4B-it/vision/mmproj-F16.gguf")},
           "mistral5": {"mtp": (3.53, "NemoChonk-Nano-95B-A7B-Preview/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
-                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")}}
+                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")},
+          "ik2": {"images": (0.64, "Inkling-2-Mini/vision/mmproj-F16.gguf")}}
 MODEL_GB = {INKLING[0]: INKLING_GB, GEMMA4[0]: GEMMA4_GB, MISTRAL5[0]: 23.21,    # {catalog id: GB of the quant alone}
             **{i: gb for d in (INKLING_OTHER, GEMMA4_OTHER, MISTRAL5_OTHER) for i, (_, gb) in d.items()}}
 
@@ -170,7 +171,7 @@ def _qwen_experts(ident: str) -> float | None:
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
             setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
-    ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
+    ("other": the files the setup offers, by their makers), "by", "note" (a line beside it, or ""), "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
     can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
     already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
@@ -185,8 +186,8 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
     ccs = _nvidia_ccs() if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else _other_sizes()
     out = [{"id": ident, "family": fam, "name": Q.shown(fam, key),
-            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
-            "installed": (fam, key) in have, "size_gb": extra.get(ident)}
+            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by,
+            "note": Q.QWEN4_NOTES.get(key, ""), "installed": (fam, key) in have, "size_gb": extra.get(ident)}
            for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
     if inkling_offered(ccs):
         ident, fam, key, by = INKLING
@@ -239,7 +240,7 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
 
 # a model's served name, the same for each of its quants
 MODEL_ID = {"qwen": Q.QWEN4_ID, "ik2": INKLING[0], "gemma4": GEMMA4[0], "mistral5": MISTRAL5[0]}
-QWEN4_IMAGES_GB = 0.9                                # (its vision tower: a file of anyone else's takes unsloth's)
+QWEN4_IMAGES_GB = 0.9                                # (its vision tower: a file of anyone else's takes unsloth's; Qwen3.8's too)
 
 
 def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
@@ -256,7 +257,7 @@ def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
         source = f"{f['repo']}:{f['quant']}"
         key = (Q.qwen4_hf_key(f["quant"], f["repo"]) if fam == "qwen" else
                f["quant"] if f["repo"] == UNSLOTH.get(fam) else source)
-        images = QWEN4_IMAGES_GB if qwen4 else extras["images"][0] if "images" in extras else None
+        images = QWEN4_IMAGES_GB if qwen4 or f["shown"] in Q.QWEN_VISION_MANIFESTS else extras["images"][0] if "images" in extras else None
         name = f["shown"] or Q.SHOWN.get(fam, f["model"])
         out.append({"id": source, "family": fam, "name": name, "quant": f"{by} {f['label']}", "group": "other", "by": by,
                     "note": "", "installed": (fam, key) in have, "size_gb": round(f["gb"] + (images or 0), 1),
@@ -377,15 +378,19 @@ def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False, op
     return cmd
 
 
-def add_command(source: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None) -> list:
+def add_command(source: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None,
+                drafter: bool = False) -> list:
     """The setup run that adds a model by its address (Add a model: mantissa.py --add-model, tools/model_add.py) - a
     repository's file, ORG/NAME:QUANT, or a GGUF on this PC - the way this install was set up (its models folder).
-    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's).  options: picked()'s."""
+    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's).  options: picked()'s;
+    drafter: with the MTP layer its GGUF leaves out (tools/moe_mtp.py)."""
     inst, o = (cfg or {}).get("installer") or {}, options or picked(None)
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--add-model", source, "--download-model", "--yes",
            "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
     if o["draft"] == "none" and not keep_config:
         cmd += ["--drafting", "off"]
+    elif drafter:
+        cmd += ["--drafting", "on"]
     if not o["images"]:
         cmd += ["--no-vision"]
     if inst.get("models_dir"):
@@ -562,7 +567,8 @@ class Puller:
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
             keep = family == "qwen" and any(models.family(models.read(p)) == "qwen"
                                             for p in models.config_paths(self.root))
-            cmd = (self.add or add_command)(source, cfg, keep, options)
+            more = {"drafter": True} if family == "moe" and options["draft"] == "mtp" else {}
+            cmd = (self.add or add_command)(source, cfg, keep, options, **more)
             self.current = Pull(source, cmd, on_success=self._keep_order(),
                                 expected=int(float(size_gb or 0) * 1e9))
             return self.current

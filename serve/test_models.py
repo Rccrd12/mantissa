@@ -1585,6 +1585,17 @@ class Picked(Served):
         self.assertEqual(M.with_shared_parts({"exe": str(self.exe), "args": [], "model_name": "mistral-5-nano",
                                               "installer": {"family": "mistral5"}}, self.d).get("mtp_off"), None)
 
+    def test_inklings_images_of_another_quant(self):
+        """Inkling 2 Mini set up twice, once without images: the second takes the first's encoder, never its drafter (one
+        given by hand to --draft)."""
+        cfg = json.loads(ik2_cfg(self.d).read_text())
+        (self.d / "d.gguf").write_bytes(b"d")
+        cfg["args"] += ["--draft", str(self.d / "d.gguf")]
+        cfg["vision"]["mmproj"] = str(self.mm)
+        (self.d / "mantissa-ik2.json").write_text(json.dumps(cfg))
+        got = M.with_shared_parts(M.read(ik2_cfg(self.d, "mantissa-ik2-text.json", vision=False)), self.d)
+        self.assertEqual((got["vision_off"]["mmproj"], got.get("mtp_off")), (str(self.mm), None))
+
     def test_the_encoder_reads_the_quants_own_gguf(self):
         """An encoder that took the vocabulary from its quant's GGUF takes it from the GGUF of the quant it is lent to."""
         cfg = json.loads(self.whole.read_text())

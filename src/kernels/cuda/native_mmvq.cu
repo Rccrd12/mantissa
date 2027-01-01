@@ -227,14 +227,25 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
     return q5_q8_dot_impl(vl, vh, u, sc, m, bq5->dm, d8);
 }
 
+// The rows a block reads (`rows` from row0 on, of n_out), on their way from the VRAM while the kernel before this one ends:
+// STRATA_PDL_WEIGHTS_FIRST(), this, STRATA_PDL_ENTRY() (pdl.hpp).
+template<typename Block>
+__device__ __forceinline__ void rows_ahead(const Block* w, int blocks_per_row, int row0, int rows, int n_out, int threads) {
+    const std::size_t row = std::size_t(blocks_per_row) * sizeof(Block);
+    const int n = rows < n_out - row0 ? rows : n_out - row0;
+    if (n > 0) strata::kernels::pdl::ahead((const uint8_t*) w + row * row0, row * n, WARP * int(threadIdx.y) + int(threadIdx.x), threads);
+}
+
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / QK, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -301,8 +312,10 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / 64, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -389,8 +402,10 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / QK, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -470,8 +485,10 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / QK, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -565,8 +582,10 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / QK, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -640,8 +659,10 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / QK, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -793,8 +814,10 @@ template<typename Weight, int Qi, bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = SmallK ? WARPS : 1;
+    rows_ahead(w, n_in / 32, ROWS * int(blockIdx.x), ROWS, n_out, WARPS * WARP);
+    STRATA_PDL_ENTRY();
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -1094,10 +1117,7 @@ __launch_bounds__(NW * WARP, 1)
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
-    if (ROWS == 1) {
-        const std::size_t row = std::size_t(n_in / F::DIV) * sizeof(typename F::Block);
-        strata::kernels::pdl::ahead((const uint8_t*) w + row * blockIdx.x, row, WARP * int(threadIdx.y) + int(threadIdx.x), NW * WARP);
-    }
+    rows_ahead(w, n_in / F::DIV, ROWS * int(blockIdx.x), ROWS, n_out, NW * WARP);
     STRATA_PDL_ENTRY();
     multi_rows<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, ROWS * int(blockIdx.x));
 }
@@ -1112,10 +1132,13 @@ template<typename T>
 __device__ __forceinline__ T pick(const T (&v)[3], int i) { return i == 0 ? v[0] : i == 1 ? v[1] : v[2]; }
 template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
-__global__ void native_mmvq_join_kernel(JoinedRows m, const Q81Block* __restrict__ x, int n_in) { STRATA_PDL_ENTRY();
+__global__ void native_mmvq_join_kernel(JoinedRows m, const Q81Block* __restrict__ x, int n_in) { STRATA_PDL_WEIGHTS_FIRST();
     const int b = int(blockIdx.x), i = b < m.end[0] ? 0 : b < m.end[1] ? 1 : 2;
-    multi_rows<F, NCOLS, NW, ROWS>(static_cast<const typename F::Block*>(pick(m.w, i)), x, pick(m.y, i), n_in, pick(m.n_out, i),
-                                   ROWS * (b - (i == 0 ? 0 : i == 1 ? m.end[0] : m.end[1])));
+    const auto* w = static_cast<const typename F::Block*>(pick(m.w, i));
+    const int row0 = ROWS * (b - (i == 0 ? 0 : i == 1 ? m.end[0] : m.end[1])), n_out = pick(m.n_out, i);
+    rows_ahead(w, n_in / F::DIV, row0, ROWS, n_out, NW * WARP);
+    STRATA_PDL_ENTRY();
+    multi_rows<F, NCOLS, NW, ROWS>(w, x, pick(m.y, i), n_in, n_out, row0);
 }
 template<typename F, int NCOLS>
 void launch_join_n(const MmvqPart* parts, int n, const Q81Block* x, int n_in, cudaStream_t s) {

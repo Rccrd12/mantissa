@@ -5,6 +5,10 @@
 
 struct double2 { double x, y; };
 #define STRATA_PDL_ENTRY()
+#define STRATA_PDL_WEIGHTS_FIRST()
+namespace strata::kernels::pdl {
+template <class T> static T early(const T* p) { return *p; }
+}
 #include "head_products.cuh"
 
 using namespace strata::blocks::heads;

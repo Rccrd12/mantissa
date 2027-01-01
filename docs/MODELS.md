@@ -35,7 +35,9 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, for speed on code): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
 | `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, its speed not measured yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
 | `qwen4-35b-gyro-m`, `-gyro-l` | AgentionAI Gyro-M and Gyro-L: the same experts, dense weights in Q8_0 (offered, not run yet) | 23.7, 28.4 GB | 8.0, 12.3 GiB |
-| `qwen4-35b-gsq-iq2_s`, `-gsq-q3_k_xxs`, `-gsq-q2_k_xl`, `-gsq-q3_k`, `-gsq-iq3_s`, `-gsq-q3_k_xl`, `-gsq-q4_k_s` | ISTA-DASLab's other GSQ-RCO files (offered, not run yet) | 24.9 to 32.4 GB | 9.4 to 15.8 GiB |
+| `qwen4-35b-gsq-iq2_s`, `-gsq-q3_k_xxs`, `-gsq-q2_k_xl`, `-gsq-q3_k`, `-gsq-iq3_s`, `-gsq-q3_k_xl` | ISTA-DASLab's other GSQ-RCO files (offered, not run yet) | 24.9 to 30.3 GB | 9.4 to 13.8 GiB |
+| `qwen4-35b-gsq-q4_k_s` | ISTA-DASLab GSQ-RCO Q4_K_S (offered, never recommended): IQ4_XS and Q4_K experts, a few layers in Q2_K and Q3_K, [measured below](#gsq-rco-q4_k_s-on-8-gb) | 32.4 GB | 15.8 GiB |
+| `qwen4-35b-q2_k_xl` | UD-Q2_K_XL (offered, never recommended): IQ3_XXS / IQ3_S / IQ4_XS experts, [measured below](#ud-q2_k_xl-or-gsq-rco-iq3_xxs-on-8-gb) | 27.7 GB | 12.4 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
@@ -86,6 +88,46 @@ ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCode
 
 Its token embedding takes 970 MiB of mapped host memory (UD-IQ4_XS's Q5_K one: 333 MiB).
 
+#### UD-Q2_K_XL or GSQ-RCO IQ3_XXS on 8 GB
+
+GSQ-RCO IQ3_XXS stays the setup's choice. unsloth's UD-Q2_K_XL, in Dynamic v3.5, is on the Models page for who prefers
+precision to speed on code. Both measured on an RTX 5070 Laptop 8 GB with 32 GB of RAM, 2026-12-29 and 31, with the app's
+settings and the MTP drafter. Despite its name UD-Q2_K_XL's experts are in 3 and 4 bits.
+
+| | GSQ-RCO IQ3_XXS | UD-Q2_K_XL |
+| --- | ---: | ---: |
+| KL divergence from UD-Q4_K_XL, English | 0.132 ± 0.007 | **0.105** ± 0.006 |
+| the same, Italian | 0.239 ± 0.011 | **0.191** ± 0.009 |
+| the same, code | 0.130 ± 0.006 | **0.074** ± 0.003 |
+| 16 problems with one exact answer, asked twice: right | 28 of 32 | 31 of 32 |
+| 12 everyday questions in Italian, tok/s (median) | 92 | 93 |
+| Code, tok/s (one text, median of 3) | **132** | 121 |
+| A chat question in Italian, tok/s (one text, median of 3) | **89** | 83 |
+| RAM free with the model loaded | 3.6 GiB | 3.3 GiB |
+
+UD-Q2_K_XL is closer to the larger quant on all three texts, most of all on code. The reference is unsloth's too, which may
+favour it a little. Over the 12 questions the two write at the same speed, within the error (-1.6%, from -6.0 to +3.0). On
+code it is about 8% slower. Its reasoning was about 10% longer, within the error too (from -6 to +31%). It isn't measured with
+16 GB of RAM or on a 6 GB card. With 2.2.2, in one session, it writes code at 134 tok/s against 150
+([all six](../README.md#other-files-of-qwen4-and-mistral-5-nano)).
+
+#### GSQ-RCO Q4_K_S on 8 GB
+
+ISTA-DASLab's 4-bit file runs on the same laptop, slower and with little RAM to spare: 2.2.1 at a 128K context, 2026-12-31.
+Its answers weren't compared.
+
+| | GSQ-RCO IQ3_XXS | GSQ-RCO Q4_K_S |
+| --- | ---: | ---: |
+| 12 everyday questions in Italian, tok/s (median) | **100** | 91 |
+| Code, tok/s (one text, median of 3) | **154** | 121 |
+| Experts in the GPU's cache | 3,109 | 1,873 |
+| Least RAM free, idle PC | 6.0 GiB | 2.5 GiB |
+| Least RAM free, 3 GiB more held by other programs | 2.5 GiB | 0.15 GiB |
+
+The engine read no experts from the SSD, even with the RAM full. How the other programs run then wasn't measured. With
+2.2.2, in one session, it writes code at 125 tok/s against 150
+([all six](../README.md#other-files-of-qwen4-and-mistral-5-nano)).
+
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too, more slowly. On 4 GB none starts, whatever the quant: the engine's own weights
 take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on 4 GB. The tensor types of every file, layer by layer, are in
@@ -102,8 +144,8 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
-- **Speed:** [the Qwen4 guide](models/qwen4-35b-a3b.md#benchmarks) has it for GSQ-RCO IQ3_XXS on an 8 GB laptop. The other
-  quants aren't measured with the current engine yet.
+- **Speed:** [the Qwen4 guide](models/qwen4-35b-a3b.md#benchmarks) has it for GSQ-RCO IQ3_XXS on an 8 GB laptop, and
+  [UD-Q2_K_XL is compared with it](#ud-q2_k_xl-or-gsq-rco-iq3_xxs-on-8-gb) above. The others aren't measured with the current engine yet.
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 
@@ -153,6 +195,8 @@ as they are. [AgentionAI's Gyro-S and Gyro-M](https://huggingface.co/agentionai/
 The engine picks its settings at load (`IK2_AUTO`), so a model file and a context size are all it needs. The full guide: [models/inkling-2-mini.md](models/inkling-2-mini.md); on a 24 GB card:
 [INKLING2-MINI.md](INKLING2-MINI.md).
 
+- **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.64 GB), read by `mantissa-vision` on the GPU only while a
+  picture is encoded.
 - **Thinking levels:** none, low, medium, high and xhigh.
 
 ### Anyone else's Inkling 2 Mini and Gemma 4 files
@@ -242,8 +286,9 @@ which engine runs it:
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it
 is); the tokenizer and the chat template are written from the GGUF (byte-level BPE with the pre-tokenizers of Qwen,
 Qwen2, GLM-4/5, DeepSeek-V3, Flint, o200k and Gemma's SentencePiece); the sampling is the one the GGUF names, else
-temperature 0.7, top-p 0.95. On the MoE engine such a model runs text only and without a drafter. Mantissa has not measured it: the
-setup, the card and the Models page say so. Its engine settings are the MoE engine's
+temperature 0.7, top-p 0.95. On the MoE engine such a model runs text only, and drafts with its MTP
+layer where the GGUF has one; GLM-4.7-Flash's, which its published quants leave out, downloads with the model (2 GB, `--drafting
+off`: not). Mantissa has not measured the model: the setup, the card and the Models page say so. Its engine settings are the MoE engine's
 ([SETTINGS.md](SETTINGS.md)); the PC tuning does not cover it yet.
 
 ### Models on llama.cpp
@@ -259,7 +304,8 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 
 - pictures work when the model's repository has its image encoder, an `mmproj` file: the setup downloads it with the
   model (`--no-vision`: not) and the Models page has its **Images** switch; no videos;
-- **Drafting** is only for Qwen4 and Gemma 4, with their own MTP, and off until you turn it on;
+- **Drafting** is on for every model that has [a drafter](#the-drafter-of-a-model-on-llamacpp), until the tuning finds the
+  model faster without;
 - the loop guard works on the thinking, the answer and the same tool call made again and again; the text inside a tool
   call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
@@ -274,6 +320,36 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 Mantissa has not measured these models one by one: their speed is llama.cpp's. One was tried on an RTX 5070 Laptop (8 GB):
 Qwen3.5-9B Q4_K_M, images on and 16K of context, all on the GPU with 256 MiB, wrote at about 58 tok/s (46 after a prompt of
 12,000 tokens) and read that prompt at about 2,100.
+
+### The drafter of a model on llama.cpp
+
+A drafter guesses the next tokens and the model checks them all in one step, so the answer is the same and can come sooner.
+The setup looks for one in this order, and **Drafting** is then on:
+
+1. the model's own file, when it has the model's MTP layers and llama.cpp drafts with that architecture's;
+2. for a GGUF on this PC, its folder; for one from Hugging Face, its repository: a file named `mtp`, `dflash` or `dspark`;
+3. `tools/llama_drafters.json`, a list of drafters by the model they were made for, each at a fixed revision with its
+   sha256. A model made from one of those, that says so in its header or its name, gets the same drafter.
+
+The file's header is read before the download, and one made for a model of another size, vocabulary or architecture is left
+out. It goes in the model's folder, under `drafter`, and in the config as `"drafter"`. `--drafting off` skips all of it.
+
+Measured on an RTX 5070 Laptop (8 GB), Q4_K_M files whole on the GPU, 16K of context, images off, three answers of 200
+tokens at temperature 0.7, twice each:
+
+| Model | Drafting off | On | Drafter |
+| --- | --- | --- | --- |
+| Qwen3.5-9B | 57 tok/s | 105 tok/s | its MTP layers |
+| Qwen3.5-9B | 57 tok/s | 154 tok/s | DFlash 2, a file of 0.87 GB |
+| Qwen3.5-4B | 94 tok/s | 191 tok/s | DFlash 2, a file of 0.46 GB |
+
+A prompt of 4,096 tokens was read 5 to 13% slower with Drafting on.
+
+A drafter takes VRAM, 0.1 to 2 GB, kept free for it when the model is loaded: a larger context, images or a smaller card can
+move part of the model to the CPU. Where the model writes faster without, the
+[tuning for this PC](SETTINGS.md#a-model-on-llamacpp) turns Drafting off. If llama.cpp can't start with the drafter, the
+model starts without it. Another way to draft goes in **More llama.cpp options**: `--spec-draft-model FILE` for a drafter of
+yours, `--spec-draft-n-max N` for the tokens a round, or another `--spec-type`.
 
 ### llama.cpp in place of Mantissa's engine
 

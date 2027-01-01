@@ -19,6 +19,7 @@
 #include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/cpu_threads.hpp"
 #include "strata/platform/idle_gate.hpp"
+#include "strata/platform/chat_file.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/layer.hpp"
@@ -1380,6 +1381,7 @@ struct ParkedConv {
     std::vector<ConvCheckpoint> checks;    ///< its checkpoints inside them (the latest ones)
     std::vector<ParkedLayer> layers;       ///< one per QSA layer
     ParkedLayer mtp;                       ///< the MTP drafter's cells (none without it)
+    std::string chat;                      ///< the name its file may have (chat=; "": never saved)
     uint64_t used = 0;
     uint64_t bytes() const {
         auto ck = [](const ConvCheckpoint& c) { return (uint64_t) (c.gdn.size() + c.ple.size() + c.tails.size() + 4 * c.ids.size()); };
@@ -1457,6 +1459,35 @@ bool park_load_layer(const strata::core::QsaState& st, const strata::kernels::Qs
         if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) { err = "dropping the streamed KV slots failed"; return false; }
     }
     return true;
+}
+
+// ---- Conversations on the SSD (MANTISSA_CHAT_DIR, set by the server; strata/platform/chat_file.hpp).  What a parked
+// conversation holds, in a file: a long chat then also comes back after a restart, an idle unload or another model.  The
+// server names the conversations it may keep (chat=NAME on GEN / GENI) and says when to save one (SAVE NAME MAX_BYTES,
+// between requests); a request whose conversation the session does not hold reads its file.
+constexpr const char* kChatState = "qwen 1";   // (another number when what a file holds means something else)
+
+/// One stream of the file: a K/V array of a QSA state, or (kv -1) its pooled indexer keys.
+struct ChatArray {
+    const strata::core::QsaState* st = nullptr;
+    int64_t layer = 0;     ///< its place in ParkedConv::layers; -1: the MTP drafter's
+    int kv = -1;
+};
+
+/// The file's parts: the three pieces of a running state, and what the layers keep past the last complete block (the
+/// pooled keys' next two rows, which later tokens write over, and the spare's key).
+enum : uint32_t { kChatGdn = 1, kChatPle = 2, kChatTails = 3, kChatEnds = 4 };
+
+/// Where a stream's rows are in the session, and how many it has room for.
+uint8_t* chat_array_ptr(const ChatArray& a, const strata::kernels::QsaShapes& qs, int64_t& rows) {
+    if (a.kv < 0) { rows = a.st->idx_pooled_rows; return (uint8_t*) a.st->idx_pooled; }
+    rows = (a.st->max_cells + qs.page_size - 1) / qs.page_size;
+    return park_kv_arrays(*a.st, qs)[(size_t) a.kv].first;
+}
+
+/// The pooled keys' rows after the last complete block of L tokens that a part keeps.
+int64_t chat_end_rows(const strata::core::QsaState& st, const strata::kernels::QsaShapes& qs, int64_t L) {
+    return std::clamp<int64_t>(st.idx_pooled_rows - L / qs.idx_block, 0, 2);
 }
 
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
@@ -3935,14 +3966,198 @@ int main(int argc, char** argv) {
             if (!stages.empty() || o.prompt_cache <= 0 || o.turn_token < 0) return 0;
             return (uint64_t) (gb * 1073741824.0);
         }();
-        bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
-        int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
-        Clock::time_point pp_t0 = Clock::now();
         auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
             std::vector<ImgKey> v;
             for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
             return v;
         };
+        // ---- conversations on the SSD (above): off with a layer split, without the conversation cache, and with a control
+        // vector (its text is not in the file's print)
+        std::string live_chat;     // the name the server gave the conversation the session holds ("": never saved)
+        const bool chats_on = stages.empty() && o.prompt_cache > 0 && !strata::kernels::cvec().loaded() &&
+                              !strata::platform::chat_dir().empty();
+        strata::platform::ChatFormat chat_fmt;
+        std::vector<ChatArray> chat_arrays;
+        if (chats_on) {
+            chat_fmt.print = std::string(kChatState) + " " STRATA_VERSION " kv=" + o.kv + " " + o.pack;
+            std::vector<std::string> files = o.native_dense_gguf;
+            for (const std::string& f : {o.native_preset, o.ple_gguf, s_mtp ? o.mtp : std::string()})
+                if (!f.empty() && std::find(files.begin(), files.end(), f) == files.end()) files.push_back(f);
+            for (const std::string& f : files) chat_fmt.print += " " + strata::platform::chat_file_stamp(f);
+            const auto add = [&](const strata::core::QsaState& st, int64_t layer) {
+                const auto kv = park_kv_arrays(st, park_qs);
+                for (size_t a = 0; a < kv.size(); ++a) {
+                    chat_arrays.push_back({&st, layer, (int) a});
+                    chat_fmt.streams.push_back({kv[a].second, (uint32_t) park_qs.page_size});
+                }
+                if (layer < 0 || st.idx_pooled == nullptr) return;
+                chat_arrays.push_back({&st, layer, -1});
+                chat_fmt.streams.push_back({(uint64_t) park_qs.idx_dim * sizeof(float), (uint32_t) park_qs.idx_block});
+            };
+            for (int64_t i = 0; i < g.n_qsa_layers(); ++i) add(ss.qsa_states[i], i);
+            if (s_mtp) add(mtp.kv_state(), -1);
+        }
+        const size_t chat_key = (size_t) park_qs.idx_dim * sizeof(float);
+        // SAVE: the conversation of that name into its file, from the session or from the ones set aside
+        auto chat_store = [&](const std::string& name, uint64_t max_bytes, strata::platform::ChatSaved& out, int64_t& tokens,
+                              std::string& why, const std::atomic<bool>& stop) -> bool {
+            tokens = 0;
+            const ParkedConv* pc = nullptr;
+            const bool from_live = live_ok && live_chat == name && !live.empty();
+            if (!from_live)
+                for (const ParkedConv& q : parked)
+                    if (q.chat == name && (pc == nullptr || q.used > pc->used)) pc = &q;
+            if (!from_live && pc == nullptr) { why = "not held"; return false; }
+            ConvCheckpoint now;                      // the running state, when it is still the session's
+            if (from_live && (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_save(now, ss, g))) {
+                cudaGetLastError();
+                why = "copying its running state failed";
+                return false;
+            }
+            const ConvCheckpoint& state = from_live ? now : pc->state;
+            const std::vector<ConvCheckpoint>& points = from_live ? checks : pc->checks;
+            strata::platform::ChatSave in;
+            in.ids = from_live ? live : pc->state.ids;
+            for (const ImgKey& k : from_live ? live_imgs : pc->state.imgs) in.pictures.push_back({k.start, k.hash});
+            const int64_t L = (int64_t) in.ids.size();
+            // the latest point to start again from: where the last turn began, for an answer written again, an edited
+            // message, or a template that drops the last answer's thinking (one inside the answer only without it)
+            const ConvCheckpoint* point = nullptr;
+            for (const ConvCheckpoint& c : points)
+                if ((int64_t) c.ids.size() < L && (point == nullptr || (point->decode && !c.decode) ||
+                                                   (point->decode == c.decode && c.ids.size() > point->ids.size())))
+                    point = &c;
+            // what the layers keep past the last complete block
+            const int64_t nq = g.n_qsa_layers();
+            std::vector<uint8_t> ends((size_t) nq * 3 * chat_key, 0);
+            for (int64_t i = 0; i < nq; ++i) {
+                const strata::core::QsaState& st = ss.qsa_states[i];
+                if (st.idx_pooled == nullptr) continue;
+                uint8_t* dst = ends.data() + (size_t) i * 3 * chat_key;
+                const size_t at = (size_t) (L / park_qs.idx_block) * chat_key, nb = (size_t) chat_end_rows(st, park_qs, L) * chat_key;
+                if (from_live) {
+                    if ((nb > 0 && cudaMemcpy(dst, (const uint8_t*) st.idx_pooled + at, nb, cudaMemcpyDeviceToHost) != cudaSuccess) ||
+                        (st.idx_dead != nullptr &&
+                         cudaMemcpy(dst + 2 * chat_key, st.idx_dead, chat_key, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                        cudaGetLastError();
+                        why = "copying its indexer keys failed";
+                        return false;
+                    }
+                } else {
+                    const ParkedLayer& l = pc->layers[(size_t) i];
+                    if (at < l.pooled.size()) std::memcpy(dst, l.pooled.data() + at, std::min(nb, l.pooled.size() - at));
+                    if (l.dead.size() == chat_key) std::memcpy(dst + 2 * chat_key, l.dead.data(), chat_key);
+                }
+            }
+            const auto part = [&](int64_t at, uint32_t what, const std::vector<uint8_t>& v) {
+                if (!v.empty()) in.parts.push_back({at, what, v.size(), v.data()});
+            };
+            part(L, kChatEnds, ends);
+            for (const ConvCheckpoint* c : {&state, point}) {
+                if (c == nullptr) continue;
+                const int64_t at = c == point ? (int64_t) c->ids.size() : L;
+                part(at, kChatGdn, c->gdn);
+                part(at, kChatPle, c->ple);
+                part(at, kChatTails, c->tails);
+            }
+            in.rows = [&](size_t s, int64_t row, int64_t rows, void* dst) -> bool {
+                strata::core::progress_beat();
+                const ChatArray& a = chat_arrays[s];
+                const uint64_t rb = chat_fmt.streams[s].bytes;
+                if (from_live) {
+                    int64_t have = 0;
+                    const uint8_t* src = chat_array_ptr(a, park_qs, have);
+                    rows = std::min(rows, have - row);
+                    return rows <= 0 || cudaMemcpy(dst, src + (uint64_t) row * rb, (size_t) ((uint64_t) rows * rb), cudaMemcpyDefault) == cudaSuccess;
+                }
+                const ParkedLayer& l = a.layer < 0 ? pc->mtp : pc->layers[(size_t) a.layer];
+                const std::vector<uint8_t>& v = a.kv < 0 ? l.pooled : l.kv[(size_t) a.kv];
+                rows = std::min<int64_t>(rows, (int64_t) (v.size() / rb) - row);
+                if (rows > 0) std::memcpy(dst, v.data() + (uint64_t) row * rb, (size_t) ((uint64_t) rows * rb));
+                return true;
+            };
+            in.stop = [&] { return stop.load(); };
+            in.max_bytes = max_bytes;
+            switch (strata::platform::chat_save(strata::platform::chat_path(name), chat_fmt, in, out, why)) {
+                case strata::platform::ChatSaveResult::saved: tokens = L; return true;
+                case strata::platform::ChatSaveResult::stopped: why = "stopped"; break;
+                case strata::platform::ChatSaveResult::too_large: why = "too large"; break;
+                case strata::platform::ChatSaveResult::failed: cudaGetLastError(); break;
+            }
+            return false;
+        };
+        // the return: the file's cells from the one holding token `from` on into the arena, its running state and its
+        // checkpoint into `back` (whose state.ids are the file's).  False: the arena is in between
+        auto chat_load = [&](strata::platform::ChatFile& f, int64_t from, ParkedConv& back, std::string& e) -> bool {
+            const int64_t L = (int64_t) back.state.ids.size(), nq = g.n_qsa_layers();
+            const auto each_state = [&](auto&& fn) -> bool {
+                for (int64_t i = 0; i < nq; ++i) if (!fn(ss.qsa_states[i])) return false;
+                return !s_mtp || fn(mtp.kv_state());
+            };
+            if (cudaDeviceSynchronize() != cudaSuccess) { e = "the GPU is not idle"; return false; }
+            if (!each_state([&](const strata::core::QsaState& st) {
+                    const int64_t cells = std::min<int64_t>((L + park_qs.page_size - 1) / park_qs.page_size * park_qs.page_size, st.max_cells);
+                    return st.kv_mode == 0 || strata::core::qsa_kv_host_reserve(st, cells, e);
+                })) return false;
+            const bool ok = f.rows(from, [&](size_t s, int64_t row, int64_t rows, const void* src) -> bool {
+                strata::core::progress_beat();
+                int64_t have = 0;
+                uint8_t* dst = chat_array_ptr(chat_arrays[s], park_qs, have);
+                const uint64_t rb = chat_fmt.streams[s].bytes;
+                rows = std::min(rows, have - row);
+                return rows <= 0 || cudaMemcpy(dst + (uint64_t) row * rb, src, (size_t) ((uint64_t) rows * rb), cudaMemcpyDefault) == cudaSuccess;
+            }, e);
+            if (!ok) { if (e.empty()) e = "copying its cells failed"; return false; }
+            bool ends_ok = false;
+            for (size_t i = 0; i < f.parts().size(); ++i) {
+                const strata::platform::ChatPart& p = f.parts()[i];
+                if (p.what == kChatEnds) {
+                    std::vector<uint8_t> v((size_t) nq * 3 * chat_key);
+                    if (p.bytes != v.size() || !f.part(i, v.data(), e)) { if (e.empty()) e = "its keys' size differs"; return false; }
+                    for (int64_t q = 0; q < nq; ++q) {
+                        const strata::core::QsaState& st = ss.qsa_states[q];
+                        if (st.idx_pooled == nullptr) continue;
+                        const uint8_t* src = v.data() + (size_t) q * 3 * chat_key;
+                        const size_t nb = (size_t) chat_end_rows(st, park_qs, L) * chat_key;
+                        if ((nb > 0 && cudaMemcpy((uint8_t*) st.idx_pooled + (size_t) (L / park_qs.idx_block) * chat_key, src, nb,
+                                                  cudaMemcpyHostToDevice) != cudaSuccess) ||
+                            (st.idx_dead != nullptr &&
+                             cudaMemcpy(st.idx_dead, src + 2 * chat_key, chat_key, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                            e = "copying its indexer keys failed";
+                            return false;
+                        }
+                    }
+                    ends_ok = true;
+                    continue;
+                }
+                ConvCheckpoint* c = &back.state;
+                if (p.tokens < L) {
+                    if (back.checks.empty() || (int64_t) back.checks.back().ids.size() != p.tokens) {
+                        back.checks.emplace_back();
+                        back.checks.back().ids.assign(back.state.ids.begin(), back.state.ids.begin() + p.tokens);
+                        back.checks.back().imgs = imgs_below(back.state.imgs, p.tokens);
+                    }
+                    c = &back.checks.back();
+                }
+                const ConvStateSizes z = conv_state_sizes(g);
+                std::vector<uint8_t>& v = p.what == kChatGdn ? c->gdn : p.what == kChatPle ? c->ple : c->tails;
+                const size_t want = p.what == kChatGdn ? z.gdn : p.what == kChatPle ? z.ple : z.tail * (size_t) nq;
+                if (p.bytes != want) { e = "its running state's size differs"; return false; }
+                v.resize(want);
+                if (!f.part(i, v.data(), e)) return false;
+            }
+            if (!ends_ok) { e = "its keys are missing"; return false; }
+            return each_state([&](const strata::core::QsaState& st) {   // a streamed layer's VRAM slots hold other blocks
+                if (st.kv_mode != 1) return true;
+                strata::kernels::kv_stream_reset(st.map, main_cs);
+                if (cudaStreamSynchronize((cudaStream_t) main_cs) == cudaSuccess) return true;
+                e = "dropping the streamed KV slots failed";
+                return false;
+            });
+        };
+        bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
+        Clock::time_point pp_t0 = Clock::now();
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed
         // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
         // the next, so each stage saves its own part when IT reaches a checkpoint position (the same rule as below:
@@ -4394,6 +4609,8 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
             if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.1.0: keep= on GEN / GENI)
+            if (chats_on)   // (chat= on GEN / GENI, and SAVE; the number is of the files this engine can read)
+                std::printf("INFO chat_files=v%016llx\n", (unsigned long long) chat_fmt.hash());
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pool_near=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
@@ -4618,6 +4835,30 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            // SAVE NAME MAX_BYTES (between requests): that conversation into its file.  "SAVED NAME TOKENS BYTES WRITTEN MS",
+            // the file's size and what was written of it; TOKENS 0 and the reason after it: not saved (BYTES then is
+            // what "too large" needs).  A STOP ends it, and the request it was for goes on at once
+            if (line.rfind("SAVE ", 0) == 0) {
+                const Clock::time_point st0 = Clock::now();
+                const size_t sp0 = line.find(' ', 5);
+                const std::string name = line.substr(5, sp0 == std::string::npos ? sp0 : sp0 - 5);
+                const uint64_t most = sp0 == std::string::npos ? 0 : std::strtoull(line.c_str() + sp0, nullptr, 10);
+                strata::platform::ChatSaved saved;
+                int64_t tokens = 0;
+                std::string why;
+                if (!chats_on || !strata::platform::chat_name_ok(name)) why = "not supported";
+                else (void) chat_store(name, most, saved, tokens, why, stop_req);
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - st0).count();
+                if (tokens > 0)
+                    std::fprintf(stderr, "mantissa serve: a conversation of %lld tokens saved on disk (%.0f MiB, %.0f written, "
+                                         "%.0f ms)\n", (long long) tokens, saved.bytes / 1048576.0, saved.written / 1048576.0, ms);
+                else if (why != "not held" && why != "stopped" && why != "too large")
+                    std::fprintf(stderr, "mantissa serve: a conversation was not saved on disk: %s\n", why.c_str());
+                std::printf("SAVED %s %lld %llu %llu %.0f%s%s\n", name.c_str(), (long long) tokens, (unsigned long long) saved.bytes,
+                            (unsigned long long) saved.written, ms, tokens > 0 ? "" : " ", tokens > 0 ? "" : why.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             if (xcache.lent() || mtp.experts_lent()) {
                 // a request while the encoder's memory is still out (the server reclaims it first, so only when
                 // that kept failing): it is taken back first - the prompt path's buffers live in that tail
@@ -4655,6 +4896,7 @@ int main(int argc, char** argv) {
             // (v2.1.0) keep=K: the prompt's first K tokens are the start every new chat of this client shares (the
             // system prompt with the tools), to keep in RAM once read (kept, --keep-prefix-gb)
             int64_t req_keep = 0;
+            std::string req_chat;   // chat=NAME: the conversation this is, which may have a file (SAVE)
             // (v2.0.0) logit_bias=ID:B,ID:B,... (OpenAI's: B in -100..100, -100 bans the token) and bias_after=ID: the
             // bias starts after that token is written - the template's </think>, so a ban keeps out of the answer
             // only and the reasoning stays as the model writes it (the Chat settings' "Block CJK characters")
@@ -4678,6 +4920,7 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "keep") req_keep = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "chat") req_chat = tok.substr(eq + 1);
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -4723,6 +4966,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            if (!chats_on || !strata::platform::chat_name_ok(req_chat)) req_chat.clear();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (geni || !mrope_identity) {
@@ -4855,8 +5099,9 @@ int main(int argc, char** argv) {
             // ---- conversations set aside (ParkedConv).  Before this request picks where it starts reading: when it
             // goes on from a parked conversation further than from what the session holds, that one comes back; and
             // when it would overwrite --park-min or more tokens of the conversation the session holds, that one is
-            // set aside first.  Afterwards the session is exactly as if the conversation had never left.
-            if (park_cap > 0) {
+            // set aside first.  Afterwards the session is exactly as if the conversation had never left.  A conversation
+            // with a file (chat=, chat_file.hpp) comes back from there when neither holds it.
+            if (park_cap > 0 || !req_chat.empty()) {
                 // how far this prompt goes on from a chain: a session's tokens and its checkpoints
                 auto reach = [&](const std::vector<int32_t>& lv, const std::vector<ImgKey>& li, bool lv_ok,
                                  const std::vector<ConvCheckpoint>& ch) -> int64_t {
@@ -4879,24 +5124,61 @@ int main(int argc, char** argv) {
                     const int64_t b = reach(parked[i].state.ids, parked[i].state.imgs, true, parked[i].checks);
                     if (b > best_at) { best = (int) i; best_at = b; }
                 }
+                strata::platform::ChatFile file;
+                bool on_disk = false;
+                if (!req_chat.empty()) {
+                    const int64_t held = best >= 0 ? best_at : here;
+                    std::string ferr;
+                    if (n - 1 >= held + kParkGain && file.open(strata::platform::chat_path(req_chat), chat_fmt, ferr) &&
+                        (int64_t) file.ids().size() <= o.max_context) {
+                        std::vector<ImgKey> pics;
+                        for (const strata::platform::ChatPicture& p : file.pictures()) pics.push_back({p.start, p.hash});
+                        int64_t at = 0;   // where this prompt can go on from: the file's end, or its checkpoint
+                        for (const strata::platform::ChatPart& p : file.parts()) {
+                            if (p.what != kChatGdn || p.tokens <= at || p.tokens > (int64_t) file.ids().size()) continue;
+                            if (starts_with(std::vector<int32_t>(file.ids().begin(), file.ids().begin() + p.tokens),
+                                            imgs_below(pics, p.tokens)))
+                                at = p.tokens;
+                        }
+                        on_disk = at >= held + kParkGain;
+                        if (on_disk) best = -1;
+                    } else if (!ferr.empty()) {
+                        std::fprintf(stderr, "mantissa serve: this conversation's file is not used: %s\n", ferr.c_str());
+                    }
+                }
                 // the tokens whose cells the arena holds for sure: the session's, or (after a cancelled request) its
                 // longest checkpoint's - every checkpoint is a prefix of them
                 std::vector<int32_t> arena = live_ok ? live : std::vector<int32_t>{};
+                std::vector<ImgKey> arena_imgs = live_ok ? live_imgs : std::vector<ImgKey>{};
                 if (!live_ok)
-                    for (const ConvCheckpoint& c : checks) if (c.ids.size() > arena.size()) arena = c.ids;
+                    for (const ConvCheckpoint& c : checks)
+                        if (c.ids.size() > arena.size()) { arena = c.ids; arena_imgs = c.imgs; }
                 ParkedConv back;
                 if (best >= 0) {
                     back = std::move(parked[(size_t) best]);
                     parked.erase(parked.begin() + best);
+                } else if (on_disk) {
+                    back.state.ids = file.ids();
+                    for (const strata::platform::ChatPicture& p : file.pictures()) back.state.imgs.push_back({p.start, p.hash});
+                    back.chat = req_chat;
                 }
+                const bool returns = best >= 0 || on_disk;
                 // the cells that stay as they are: a return copies from here on, this request reads from here on
-                const int64_t keep_at = best >= 0 ? common(arena, back.state.ids) : here;
-                if (live_ok && (int64_t) live.size() - keep_at >= std::max<int64_t>(1, o.park_min)) {
+                int64_t keep_at = returns ? common(arena, back.state.ids) : here;
+                if (returns)   // (another picture's rows have the same tokens)
+                    while (keep_at > 0 && imgs_below(arena_imgs, keep_at) != imgs_below(back.state.imgs, keep_at)) {
+                        int64_t last = 0;
+                        for (const std::vector<ImgKey>* v : {&arena_imgs, &back.state.imgs})
+                            for (const ImgKey& k : *v) if (k.start < keep_at) last = std::max(last, k.start);
+                        keep_at = last;
+                    }
+                if (park_cap > 0 && live_ok && (int64_t) live.size() - keep_at >= std::max<int64_t>(1, o.park_min)) {
                     const Clock::time_point pt0 = Clock::now();
                     const int64_t L = (int64_t) live.size();
                     ParkedConv pc;
                     pc.state.ids = live;
                     pc.state.imgs = live_imgs;
+                    pc.chat = live_chat;
                     bool ok = cudaDeviceSynchronize() == cudaSuccess && checkpoint_save(pc.state, ss, g);
                     pc.layers.resize((size_t) g.n_qsa_layers());
                     for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
@@ -4940,19 +5222,24 @@ int main(int argc, char** argv) {
                                      total / 1048576.0);
                     }
                 }
-                if (best >= 0) {
+                if (returns) {
                     const Clock::time_point pt0 = Clock::now();
+                    const char* where = on_disk ? "disk" : "RAM";
                     std::string perr;
                     bool ok = kv_reserve((int64_t) back.state.ids.size(), perr);   // (it can be longer than this prompt)
-                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
-                        ok = park_load_layer(ss.qsa_states[i], park_qs, keep_at, back.layers[(size_t) i], main_cs, perr);
-                    if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, keep_at, back.mtp, main_cs, perr);
+                    if (on_disk) {
+                        ok = ok && chat_load(file, keep_at, back, perr);
+                    } else {
+                        for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                            ok = park_load_layer(ss.qsa_states[i], park_qs, keep_at, back.layers[(size_t) i], main_cs, perr);
+                        if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, keep_at, back.mtp, main_cs, perr);
+                    }
                     if (ok && !checkpoint_restore(back.state, ss, g)) { ok = false; perr = "restoring its running state failed"; }
                     if (!ok) {
                         // the arena is in between: this request reads its prompt from the start
                         cudaGetLastError();
-                        std::fprintf(stderr, "mantissa serve: bringing a conversation back from RAM failed (%s); reading it "
-                                             "again\n", perr.c_str());
+                        std::fprintf(stderr, "mantissa serve: bringing a conversation back from %s failed (%s); reading it "
+                                             "again\n", where, perr.c_str());
                         live_ok = false;
                         checks.clear();
                     } else {
@@ -4970,8 +5257,9 @@ int main(int argc, char** argv) {
                         live = std::move(back.state.ids);
                         live_imgs = std::move(back.state.imgs);
                         live_ok = true;
-                        std::fprintf(stderr, "mantissa serve: a conversation of %zu tokens back from RAM in %.0f ms (cells "
-                                             "from %lld copied; %zu set aside)\n", live.size(),
+                        live_chat = back.chat;
+                        std::fprintf(stderr, "mantissa serve: a conversation of %zu tokens back from %s in %.0f ms (cells "
+                                             "from %lld copied; %zu set aside)\n", live.size(), where,
                                      std::chrono::duration<double, std::milli>(Clock::now() - pt0).count(),
                                      (long long) keep_at, parked.size());
                     }
@@ -5023,6 +5311,7 @@ int main(int argc, char** argv) {
                         live = kp.state.ids;
                         live_imgs = kp.state.imgs;
                         live_ok = true;
+                        live_chat.clear();
                         kp.used = ++kept_clock;
                         std::fprintf(stderr, "mantissa serve: the kept start of new chats (%zu tokens) back from RAM in "
                                              "%.0f ms (cells from %lld copied)\n", live.size(),
@@ -5996,6 +6285,7 @@ int main(int argc, char** argv) {
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0;
+                live_chat = req_chat;
             }
             if (window_failed) continue;   // the ERR was reported: the engine lives, the next request runs
             static const bool state_hash = std::getenv("MANTISSA_STATE_HASH") != nullptr;

@@ -22,11 +22,14 @@ On **Windows (MSVC + CUDA 13.x)**, run the same CMake command from a Developer C
 
 ### 2. Build the image encoder (optional)
 
-Images go through `mantissa-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `mantissa-vision`, a small program built on llama.cpp's `mtmd` library at the commit the setup pins. `tools/vision/mtmd_patch.py` adds to it the Inkling 2 image tower, which upstream has since tag `b12590`: on the CPU, with the F32 weights, the two give the same rows to 2 parts in a million. The app's setup does all of this by itself.
 
 ```bash
-git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
-cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
+git init -q third_party/llama.cpp
+git -C third_party/llama.cpp fetch --depth 1 https://github.com/ggml-org/llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d
+git -C third_party/llama.cpp checkout -q FETCH_HEAD
+python tools/vision/mtmd_patch.py third_party/llama.cpp
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp
 cmake --build build-vision -j 24 --target mantissa-vision
 ```
 
@@ -35,13 +38,14 @@ This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON
 ### 3. Get the weights and the tokenizer
 
 ```bash
-hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir models
+hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-F16.gguf --local-dir models
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 \
   --chat-template tools/ik2/chat_template.jinja --check
+python tools/vision_vocab.py --as-llama gpt-4o models/Inkling-2-Mini-UD-Q4_K_XL.gguf models/inkling2-vocab.gguf
 ```
 
-The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking Machines' own repository; skip it if you run the configs without the drafter. The third writes the tokenizer files the server reads to `ik2/tokenizer`. Only `UD-Q4_K_XL` works: `UD-Q8_K_XL` keeps the experts of the last 4 layers in BF16, which the engine doesn't load. Both files carry the same NVFP4 experts for layers 0 to 19, so `UD-Q8_K_XL` wouldn't be faster or much more exact anyway.
+The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking Machines' own repository; skip it if you run the configs without the drafter. The third writes the tokenizer files the server reads to `ik2/tokenizer`. The last writes the vocabulary file the image encoder opens in place of the model's, whose architecture its llama.cpp doesn't know; skip it, and `mmproj-F16.gguf`, for text only. Only `UD-Q4_K_XL` works: `UD-Q8_K_XL` keeps the experts of the last 4 layers in BF16, which the engine doesn't load. Both files carry the same NVFP4 experts for layers 0 to 19, so `UD-Q8_K_XL` wouldn't be faster or much more exact anyway.
 
 ### 4. Run
 

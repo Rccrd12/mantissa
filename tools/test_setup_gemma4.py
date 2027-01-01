@@ -292,7 +292,7 @@ class Drafter(unittest.TestCase):
     def step(self, **kw):
         got = []
 
-        def offer(a, what, folder, files, m):
+        def offer(a, what, folder, files, m, optional=False):
             got.append((what, files, m))
             files[0].parent.mkdir(parents=True, exist_ok=True)
             files[0].write_bytes(b"g")
@@ -382,7 +382,7 @@ class Vision(unittest.TestCase):
     def step(self, **kw):
         got = []
 
-        def offer(a, what, folder, files, m):
+        def offer(a, what, folder, files, m, optional=False):
             got.append((what, files, m))
             files[0].parent.mkdir(parents=True, exist_ok=True)
             files[0].write_bytes(b"g")
@@ -495,7 +495,7 @@ class Another(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         got = []
 
-        def offer(a, what, folder, files, m):
+        def offer(a, what, folder, files, m, optional=False):
             got.append((what, files))
             for f in files:
                 f.write_bytes(b"g")

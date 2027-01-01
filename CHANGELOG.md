@@ -7,7 +7,74 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.2.2 (2026-12-31)
+## Unreleased
+
+**Drafting on llama.cpp, for every model that has a drafter, dense ones too, and on by default.** The setup finds the
+drafter by itself: in the model's own file, beside it, in its repository, or in a list of 19 models. On an RTX 5070 Laptop
+8 GB, Qwen3.5-9B writes at 105 tok/s with its own MTP layers and at 154 with a DFlash 2 drafter, instead of 57;
+Qwen3.5-4B at 191 instead of 94. The tuning for your PC turns it off where the model is faster without, and the Models page
+has the switch.
+
+## 2.2.2 (2027-01-01)
+
+**Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
+32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s with Drafting off and from 35 to 50 with it, and
+`GSQ-RCO-IQ2_XXS` from about 79 to 85 with it off. The engine reads the experts from the SSD itself instead of leaving it to
+Windows, and keeps in RAM the ones used lately. Measured on that PC only.
+
+**GLM-4.7-Flash writes about 12% faster and Gemma 4 without Drafting about 6%**, on an RTX 5070 Laptop 8 GB: 69 to 77 tok/s
+and 72 to 76 on code. Part of it is for an RTX 50 only. Not tried on another card.
+
+**Models on llama.cpp draft too, wherever llama.cpp has a drafter for them.** It is on by default, and Tune for this PC turns
+it off where the model writes faster without. On an RTX 5070 Laptop 8 GB Qwen3.5-9B goes from 57 to 105 tok/s with its own
+MTP layers, and to 154 with a DFlash 2 drafter; a 4,096-token prompt is read 5 to 13% slower. The setup finds the drafter in
+the model's file, beside it, in its repository or in a list of 19 models. A model already set up gets one by running its setup
+again.
+- **A drafter llama.cpp can't start with is left out**, where the model didn't start at all.
+
+**GLM-4.7-Flash comes with its drafter.** Adding the model downloads its MTP layer too, 2 GB, and the page says so first. A
+model already set up gets it from Models › Drafting › MTP.
+
+**Tune for this PC keeps the gains it used to throw away on some cards.** The second to answer the same question finds its
+experts in VRAM already, 20% faster on an RTX 3070, and that decided the final check instead of the setting being tried. Each
+question is now asked in both orders and the two count as one. In a simulation of such a card, a PCIe share that is really
+10% faster is kept in 77 to 99% of the tunings, where it was in 1 to 5%. It takes about half a minute more.
+
+**More GGUF files open.** A file that writes four dimensions for every tensor, as NVIDIA's do, was refused. A model with the
+`tekken` tokenizer now reads text as llama.cpp does, where its words were split as Qwen's.
+
+**The setup in a terminal says what really happens.** After a no to a drafter or to the vision tower it goes on without it,
+and no longer asks you to run it again. It names who publishes the model's file, and that `--import-model` links files and
+moves none. The browser is mentioned only when this start opens it.
+- **`Mantissa-Server-Windows.zip` writes UTF-8** to a log file or to the program that started it, instead of Windows' old
+  code page.
+
+**Inkling 2 Mini reads pictures.** The setup downloads its image encoder, 0.64 GB, with the model, and the Models page has
+its Images switch. The encoder uses the GPU only while it reads a picture. A model already set up gets it from the Models
+page or by running the setup again.
+
+**Qwen3.8-Flash-Next reads pictures too**, with its own image encoder, 0.9 GB. Run its setup again to add it to a model
+already set up. Its answers about a picture haven't been tried on a GPU yet.
+
+**Long chats go on after a restart without being read again**, with Qwen4 35B A3B and Mistral 5 Nano. What the model has read
+of a chat of 4,096 tokens or more is saved on the SSD, and comes back when you open it again after a restart, an unload or
+another model.
+- **Disk space for chats, in Settings › Chat defaults, sets how much they may take:** 8 GB, up to 64, 0 for none. When it is
+  full, the chat unused for longest makes room, and is only read again.
+- **Incognito chats are never saved**, and deleting a chat deletes its file.
+
+The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
+
+**Qwen4 35B A3B no longer slips Chinese characters into answers in other languages.** The switch that blocks Chinese,
+Japanese and Korean characters is now on by default. A chat with those characters, a picture, one of those languages by name
+or a translation keeps them. Over 12 questions in Italian no answer had a Chinese character, against 6 without the block, at
+the same speed. English words can still slip in. Settings › Chat defaults turns it off; an "off" from an earlier version
+isn't kept, because it was the default.
+- **UD-Q2_K_XL is unsloth's Dynamic v3.5 file.** It is closer to the larger UD-Q4_K_XL than the recommended GSQ-RCO IQ3_XXS,
+  and about 10% slower on code. The Models page says that its experts are in 3 and 4 bits. A copy of the file before it isn't
+  downloaded again.
+- **The README has the speed of six Qwen4 files**, measured in one session with this version on the 8 GB laptop, and of four
+  of Mistral 5 Nano.
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
 up from a point close to the end. On an RTX 5070 Laptop 8 GB, a chat stopped by the loop guard goes on after 0.9 s where it
@@ -138,6 +205,13 @@ since. The Models page has Drafting for them.
 work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
 chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
 instructions › Work note turns it off.
+- **It is written while the model works**: the model adds a line when a part works and when what it tries has failed twice.
+  After each answer of a job the note is brought up to date, also with the rules you gave in your message, and a new message
+  stops that at once. In 6 small jobs with Qwen4 and Mistral 5 Nano it held 35 of the 36 facts looked for before any summary;
+  a line took 0.8 to 3.0 s, once 10.8, on an RTX 5070 Laptop 8 GB.
+
+**`tool_choice` with a named tool opens the call in Mistral 5 Nano's own form**, where it was opened in Qwen's. An incognito
+chat's summary stays out of the transcripts, like the chat.
 
 ## 2.2.1 (2026-12-29)
 

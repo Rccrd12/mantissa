@@ -219,6 +219,12 @@ class Vision(unittest.TestCase):
         got = GGUFFile(voc)
         self.assertEqual((got.metadata, got.tensors), (GGUFFile(gyro).metadata, []))
         self.assertEqual(voc.stat().st_size % 32, 0)
+        # (the first part of a split file: the copy says it is whole, else llama.cpp looks for the others)
+        parts = self.d / "parts.gguf"
+        b = plain.read_bytes()
+        parts.write_bytes(b[:16] + struct.pack("<Q", 3) + s("split.count") + struct.pack("<IH", 2, 3) + b[24:])
+        vision_vocab.write(parts, voc)
+        self.assertEqual(GGUFFile(voc).metadata, {**GGUFFile(plain).metadata, "split.count": 1})
 
     def test_config(self):
         """The config: "vision" and the engine's --vision with the encoder, neither without; a setup again writes them
@@ -263,8 +269,10 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
+Q2 = "qwen4-35b-q2_k_xl"        # unsloth's UD-Q2_K_XL in Dynamic v3.5: tested on its own (test_q2_k_xl)
 GYRO = ("qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast")   # AgentionAI's: tested on their own (test_gyro)
-NOT_RUN = tuple(k for k in Q.QWEN4_QUANTS if k in Q.QWEN4_NOT_RUN)   # ISTA-DASLab's and AgentionAI's other files: tested on their own (test_not_run)
+GSQ_Q4 = "qwen4-35b-gsq-q4_k_s"   # ISTA-DASLab's largest: run, not recommended
+OTHERS = tuple(k for k in Q.QWEN4_QUANTS if k in Q.QWEN4_NOT_RUN or k == GSQ_Q4)   # ISTA-DASLab's and AgentionAI's other files: tested on their own (test_the_other_files)
 Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
 SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
          "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
@@ -375,7 +383,7 @@ class AddonDownloads(unittest.TestCase):
             p.stop()
         shutil.rmtree(self.d, ignore_errors=True)
 
-    def offer(self, yes: bool, addon: bool):
+    def offer(self, yes: bool, addon: bool, optional: bool = False):
         import hashlib
         body = b"MTP" * 1000
         m = {"about": "the MTP layer", "repo": "unsloth/x", "revision": "0" * 40, "folder": "MTP",
@@ -388,11 +396,12 @@ class AddonDownloads(unittest.TestCase):
             for s in missing:
                 s.write_bytes(body)
 
-        a = types.SimpleNamespace(yes=yes, download_model=False)
+        a, self.said = types.SimpleNamespace(yes=yes, download_model=False), []
         with patch.object(mantissa, "in_window", lambda: False), patch.object(mantissa, "rotational", lambda d: False), \
+                patch.object(mantissa, "say", lambda msg="": self.said.append(msg)), \
                 patch.object(mantissa, "fetch_files", fetch), patch.object(mantissa.shutil, "which", lambda n: "curl"), \
                 patch.object(mantissa, "ask", lambda q, c, default, yes: asked.append(q) or (default if yes else "n")):
-            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon)
+            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon, optional=optional)
         return got, f.exists(), asked
 
     def test_yes_downloads_an_addon(self):
@@ -405,6 +414,22 @@ class AddonDownloads(unittest.TestCase):
     def test_no_yes_asks_for_an_addon(self):
         got, there, asked = self.offer(yes=False, addon=True)
         self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_a_no_stops_the_setup_only_for_the_model(self):
+        """After a no to the model the setup ends and says how to go on; after a no to the rest it goes on without it."""
+        for kw, stops in (({"addon": False}, True), ({"addon": True}, False), ({"addon": False, "optional": True}, False)):
+            self.assertFalse(self.offer(yes=False, **kw)[0])
+            self.assertEqual(any("Nothing was downloaded" in x for x in self.said), stops, kw)
+
+    def test_what_the_setup_goes_on_without_is_optional(self):
+        """Every offer whose no ends in a warning, not in the setup's end."""
+        src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
+        calls = [m.start() for m in re.finditer(r"not offer_download\(a, ", src)]
+        after = [src[i:i + 400].split(":\n", 1) for i in calls]
+        goes_on = [head for head, body in after if body.lstrip().startswith("warn(")]
+        self.assertGreaterEqual(len(goes_on), 9)
+        for head in goes_on:
+            self.assertRegex(head, r"(addon|optional)=True\)$")
 
     def test_drafters_are_addons(self):
         src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
@@ -528,7 +553,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *GYRO, *NOT_RUN, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *GYRO, *OTHERS, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -559,7 +584,7 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         # unsloth's eight, its seven smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones and unsloth's
         # UD-Q5_K_M, whose shard 2 is the table under their own names
-        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + len(GYRO) + len(NOT_RUN) + 2)
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + len(GYRO) + len(OTHERS) + 2)
         self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
@@ -584,6 +609,19 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
         self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
+    def test_q2_k_xl(self):
+        """unsloth's UD-Q2_K_XL: the Dynamic v3.5 file, the one measured; the file published before it named too.  Offered,
+        never recommended."""
+        m = mantissa.qwen_entry(Q2)
+        s1, s2 = m["files"]
+        old = json.loads(mantissa.QWEN_UNSLOTH[Q2][1].read_text(encoding="utf-8"))["also_sha256"][s1]
+        self.assertEqual((m["revision"], m["files"][s1], m["experts_gib"]),
+                         ("e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda", 16161538144, 12.4))
+        self.assertIn("ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70", m["sha256"][s1])
+        self.assertEqual(old, ["f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"])
+        self.assertEqual((m["ngram"], m["sha256"][s2]), (s2, NGRAM_SHA))
+        self.assertIn(Q2, Q.QWEN4_NOT_RECOMMENDED)
+
     def test_gyro(self):
         """AgentionAI's Gyro GGUFs: one file without the n-gram table, kept as shard 1 under the other quants' naming,
         shard 2 unsloth's table; offered, never recommended (not measured on every PC)."""
@@ -606,22 +644,22 @@ class Qwen4Quants(unittest.TestCase):
             self.assertIn(f"Qwen4-35B-A3B-{quant}-noPLE.gguf", mantissa.search_form(self.d / s1, m)["names"])
             self.assertEqual(mantissa.qwen_vision_model(key)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
-    def test_not_run(self):
+    def test_the_other_files(self):
         """ISTA-DASLab's other GSQ-RCO files and AgentionAI's other Gyro ones: shard 1 theirs, shard 2 unsloth's n-gram
-        table; offered, never recommended, "not tested" on the Models page."""
-        self.assertEqual(len(NOT_RUN), 9)
-        for key in NOT_RUN:
+        table; offered, never recommended, "not tested" on the Models page but the one that was run."""
+        self.assertEqual(len(OTHERS), 9)
+        for key in OTHERS:
             quant = Q.QWEN4_QUANTS[key]
             gyro = quant.startswith("Gyro")
             self.assertEqual(Q.resolve(f"qwen4-35b-a3b-{quant.lower()}"), ("qwen", key))
             self.assertEqual(Q.shown("qwen", key), f"Qwen4-35B-A3B · {'AgentionAI' if gyro else 'ISTA-DASLab'} {quant}")
             self.assertIn(key, Q.QWEN4_NOT_RECOMMENDED)
-            self.assertIn(("qwen", key), Q.NOT_TESTED)
+            self.assertEqual(("qwen", key) in Q.NOT_TESTED, key != GSQ_Q4)
             m = mantissa.qwen_entry(key)
             s1, s2 = m["files"]
             self.assertEqual((m["ngram"], m["files"][s2], m["sha256"][s2]), (s2, 11520258240, NGRAM_SHA))
             self.assertRegex(m["sha256"][s1], r"^[0-9a-f]{64}$")
-            self.assertEqual(len({m["sha256"][next(iter(m["files"]))] for m in map(mantissa.qwen_entry, NOT_RUN)}), 9)
+            self.assertEqual(len({m["sha256"][next(iter(m["files"]))] for m in map(mantissa.qwen_entry, OTHERS)}), 9)
             self.assertLess(m["experts_gib"], m["files"][s1] / 2**30)
             theirs = "agentionai/Qwen4-35B-A3B-Gyro-GGUF" if gyro else "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
             name = f"Qwen4-35B-A3B-{quant}-noPLE.gguf" if gyro else f"Qwen4-35B-A3B-{quant}-00001-of-00002.gguf"
@@ -671,6 +709,20 @@ class Qwen4Quants(unittest.TestCase):
             self.assertIsNone(mantissa.qwen_model_step(type("A", (), {"no_search": True})(), iq3, "qwen4-35b-iq3_xxs", self.d))
         self.assertTrue(os.path.samefile(q4 / Q4_SHARDS[1], iq3 / s2))
         self.assertEqual(asked, [[s1]])
+
+    def test_the_setup_names_who_publishes_the_file(self):
+        class Enough(Exception):
+            pass
+        pc = {"gpus": [{"index": 0, "vram_gb": 8.0}]}
+        for key, who in ((GSQ, "ISTA-DASLab"), (Q4, "unsloth")):
+            said = []
+            with patch.object(mantissa, "mem_gb", lambda: (31.6, 20.0)), patch.object(mantissa, "ok", said.append), \
+                    patch.object(mantissa, "warn"), patch.object(mantissa, "check_small_gpu"), \
+                    patch.object(mantissa, "qwen4_vram_gib", lambda gpus: 8.0), \
+                    patch.object(mantissa, "choose_qwen_quant", lambda *a: key), \
+                    patch.object(mantissa, "choose_context", side_effect=Enough), self.assertRaises(Enough):
+                mantissa.set_up_qwen(types.SimpleNamespace(), {}, pc, choosing=True)
+            self.assertIn(f" - {who}'s GGUF of Qwen4-35B-A3B, Apache License 2.0 (", said[-1])
 
     def test_recommended(self):
         """On a card under 10 GiB ISTA-DASLab's GSQ-RCO IQ3_XXS, whatever the RAM; on a
@@ -819,6 +871,12 @@ class Qwen4(unittest.TestCase):
         with patch.object(mantissa, "ROOT", self.d):
             mantissa.qwen_sync()
             self.assertEqual(mantissa.profile_dims(key), (48, 512))
+        # (its own image encoder, also where the manifest was written before it had one: Qwen4's is 2048 wide, not 2560)
+        v = mantissa.qwen_vision_model(key)
+        self.assertEqual((v["repo"], v["revision"], v["files"]), ("unsloth/Qwen3.8-Flash-Next-GGUF", m["revision"],
+                                                                  {"mmproj-F16.gguf": 904004000}))
+        self.assertEqual(v["sha256"], {"mmproj-F16.gguf": "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"})
+        self.assertTrue(v["about"].startswith("Qwen3.8-Flash-Next's vision tower"))
         d = self.d / "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
         pack = d / "pack"
         (pack / "tokenizer").mkdir(parents=True)

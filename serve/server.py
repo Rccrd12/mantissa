@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.request
 import uuid
 import socketserver
@@ -68,6 +69,7 @@ agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.
 from serve import worknote  # noqa: E402  (the work note of a long job, whole again after a summary)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
+from serve import chat_files  # noqa: E402  (long chats kept on the SSD: Settings > Chat defaults > Disk space for chats)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import llamacpp  # noqa: E402  (the second engine, llama.cpp: LlamaService)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
@@ -80,7 +82,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
+                            Gemma4Rewriter, MS_ARGS, MS_CALLS, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.qwen_calls import QwenCallTail, after_arity  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
@@ -95,7 +97,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.read_ahead import ReadAhead  # noqa: E402
 from serve.benchmark import Benchmark  # noqa: E402
-from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve.update import RESTART_EXIT, Updater, utf8_output  # noqa: E402
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
@@ -480,6 +482,7 @@ ENGINE_ERROR_STATUS = 422
 # an engine's END line (ahead of the request's DONE) carries the decode's own reason (#827) - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
+CHAT_NAME = re.compile(r"[0-9a-f]{32}")          # (chat_files.name_of's: what a chat is called to the engine)
 
 
 def with_partial(items, text_of):
@@ -850,40 +853,41 @@ def cjk_token_ids(tok) -> list[int]:
     return out
 
 
-CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
-            "one of those languages, answer in English.")
+# the characters cjk_bytes knows, in text
+CJK_CHAR = re.compile(r"[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7ff\uf900-\ufaff\uff00-\uff7f\U00020000-\U0003ffff]")
+# the languages and their countries by name, their scripts, and what may ask for any language (a translation, a list of
+# them), in the languages Mantissa's users write most: matched on lower-case text without accents
+CJK_NAMED = re.compile(
+    r"\b(?:chin(?:a|e|o|os|as|es|ese|esa|esas|ois\w*|esisch\w*|ees\w*|sk\w*)|cin(?:a|ese|esi|ce)|giappon\w*|japon\w*|japan\w*|"
+    r"core(?:a|e|an[oaie]s?|en\w*|ce)|kore\w*|mandarin\w*|canton(?:es|ese|ais)|kanji|hanzi|hanja|kana|hiragana|katakana|furigana|"
+    r"romaji|hangul|pinyin|cjk|ideogra\w*|lingue|languages|langues|sprachen|idiomas|linguas|multilin\w*|translat\w*|tradu\w*|"
+    r"ubersetz\w*|i18n|unicode)\b|кита[ий]|япон|коре[ия]|перев[ео]д")
 
 
-def writes_cjk(messages: list) -> bool:
-    """Whether a user message holds a Chinese, Japanese or Korean character: CJK_NOTE goes only to those
-    conversations.  Told it in every chat, Qwen4 with its thinking off answered about half of the Italian questions
-    entirely in English ("I must respond in English per..."): 11-13 of 24 with block_cjk, 0 of 24 without."""
+def about_cjk(messages: list) -> bool:
+    """Whether a conversation has to do with Chinese, Japanese or Korean, so that "block_cjk" leaves it alone: a
+    character of theirs in what the user, the system message or a tool wrote (not in the answers: the model's own slips
+    are there), one of the languages named by the user or the system message (CJK_NAMED), or a picture, which may show
+    them."""
     for m in messages:
-        if m.get("role") != "user":
+        role, c = m.get("role"), m.get("content")
+        if role == "assistant":
             continue
-        c = m.get("content")
-        parts = [c] if isinstance(c, str) else [p.get("text") for p in c if isinstance(p, dict)] \
-            if isinstance(c, list) else []
-        if any(isinstance(t, str) and cjk_bytes(t.encode("utf-8")) for t in parts):
-            return True
+        for p in [c] if isinstance(c, str) else c if isinstance(c, list) else ():
+            t = p.get("text") if isinstance(p, dict) else p
+            if isinstance(p, dict) and re.search("image|video", str(p.get("type"))):
+                return True
+            if not isinstance(t, str):
+                continue
+            if CJK_CHAR.search(t):
+                return True
+            if role != "tool":
+                low = t.lower()
+                if not low.isascii():
+                    low = "".join(x for x in unicodedata.normalize("NFD", low) if not unicodedata.combining(x))
+                if CJK_NAMED.search(low):
+                    return True
     return False
-
-
-def with_cjk_note(messages: list) -> list:
-    """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
-    in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
-    fragment it then goes on from (" Les Givral's 2025 ...")."""
-    if messages and messages[0].get("role") in ("system", "developer"):
-        first = dict(messages[0])
-        c = first.get("content")
-        if isinstance(c, str):
-            first["content"] = (c.rstrip() + "\n\n" + CJK_NOTE) if c.strip() else CJK_NOTE
-        elif isinstance(c, list):
-            first["content"] = [*c, {"type": "text", "text": "\n\n" + CJK_NOTE}]
-        else:
-            first["content"] = CJK_NOTE
-        return [first, *messages[1:]]
-    return [{"role": "system", "content": CJK_NOTE}, *messages]
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -974,6 +978,9 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
     return (now[0] - base[0]) <= max(0.5, STALL_CPU_SHARE * window_s) and (now[1] - base[1]) <= STALL_IO_EPS_B
 
 
+OPENING_PAGE = False   # this start opens the page in the browser once the model is ready (--open), and has not yet
+
+
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
     """While the engine starts, say in the server window what it is doing, from its log: the start reads tens of GB
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
@@ -1011,7 +1018,8 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                 if "PLE on" in line or "expert arena:" in line:
                     say("arena", f"[mantissa] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window; the browser opens when it is ready.")
+                                 "         Please wait and don't close this window"
+                                 + ("; the browser opens when it is ready." if OPENING_PAGE else "."))
                 elif " loaded " in line and "GiB at" in line:
                     say("loaded", "[mantissa] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
@@ -1058,6 +1066,7 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    chat_files = None  # serve/chat_files.py's ChatFiles: which chats the engine may keep on the SSD; kept across restarts
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
@@ -1567,6 +1576,53 @@ class StrataEngine:
                 best = k
         return f" keep={best}" if best else ""
 
+    def chat_name(self, sampling) -> str | None:
+        """The chat this request is of, when the engine may keep it on the SSD (chat_files.py): its `chat=` key."""
+        name = (sampling or {}).get("_chat")
+        if self.chat_files is None or self.multi or not isinstance(name, str) or not CHAT_NAME.fullmatch(name):
+            return None
+        return name if self.chat_files.ready(getattr(self, "info", None)) else None
+
+    def save_chats(self, names, waiting=None, timeout: float = 60.0) -> None:
+        """Those chats into their files, between requests (the caller holds the FIFO, so no request is reading the
+        lines).  waiting (Fifo.waiting): a request that comes meanwhile stops the save, which stays to do."""
+        for name in names:
+            if waiting is not None and waiting():
+                return
+            why = self.chat_files.save(name, functools.partial(self._save_chat, waiting=waiting, timeout=timeout))
+            if why == "stopped" or not self.alive():
+                return
+
+    def _save_chat(self, name: str, most: int, waiting=None, timeout: float = 60.0) -> tuple[int, int, str]:
+        """SAVE <name> <max bytes> -> the engine's SAVED line: the tokens saved (0: not), the file's bytes, why not."""
+        try:
+            self._send(f"SAVE {name} {most}\n")
+            end, stopped = time.monotonic() + timeout, False
+            while time.monotonic() < end:
+                if not stopped and waiting is not None and waiting():
+                    stopped = True
+                    self._send("STOP\n")
+                try:
+                    line = self.lines.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    self.lines.put(None)                  # (the engine is gone: the next reader hears it too)
+                    return 0, 0, "the engine ended"
+                if line.startswith("STAT "):
+                    self._parse_stat(line)
+                elif line.startswith("NOTE "):
+                    print("[mantissa] " + line[5:].strip(), flush=True)
+                elif line.startswith("SAVED "):
+                    f = line.split(None, 6)
+                    if len(f) >= 6 and f[1] == name:
+                        return int(f[2]), int(f[3]), f[6].strip() if len(f) > 6 else ""
+                elif line.startswith("ERR"):
+                    return 0, 0, line[4:].strip()
+            return 0, 0, "the engine did not answer"
+        except (OSError, ValueError) as e:
+            return 0, 0, str(e)
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
@@ -1581,12 +1637,18 @@ class StrataEngine:
         if self.multi:
             yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
             return
+        chat = self.chat_name(sampling)
+        if self.chat_files is not None:                   # the chat this request takes the engine from is saved first
+            self.save_chats([n for n in self.chat_files.due(0) if n != chat])
+        if chat:
+            self.chat_files.asked(chat)
+        self.__dict__["_running"] = True
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
+        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids) + (f" chat={chat}" if chat else "")
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -1599,6 +1661,7 @@ class StrataEngine:
                 self.proc.stdin.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
+            self.__dict__["_running"] = False
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
@@ -1720,6 +1783,10 @@ class StrataEngine:
                         if said:
                             print(f"[mantissa] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
+            self.__dict__["_running"] = False
+            if chat:                                      # (what the engine holds of it now: saved once it is quiet)
+                last = self.last or {}
+                self.chat_files.answered(chat, int(last.get("prompt_tokens") or 0) + int(last.get("generated") or 0))
 
     # How long, after an ERR, the reader waits for the DONE that may follow it: an engine that prints one does so right
     # after (in the same flush), others print none for most errors - so a short wait, not DRAIN_S.
@@ -1934,6 +2001,14 @@ class StrataEngine:
         wait = float(os.environ.get("MANTISSA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
+            if self.chat_files is not None:                # the chats not saved yet, before what it holds goes
+                end = time.monotonic() + 3.0
+                if self.__dict__.get("_running") and self.can_stop:
+                    self._send("STOP\n")
+                    while self.__dict__.get("_running") and time.monotonic() < end:
+                        time.sleep(0.02)
+                if not self.__dict__.get("_running") and self.alive():
+                    self.save_chats(self.chat_files.due(0), timeout=10.0)
             # a request in flight ends at its next step first: QUIT alone lets it run to max_tokens before the engine ends
             self._send(*(["STOP\n"] if self.can_stop else []), "QUIT\n")
             end = time.monotonic() + wait
@@ -2829,11 +2904,15 @@ class Detokenizer:
         return delta
 
 
+SPEC_NAMES = {"draft-mtp": "MTP", "draft-dflash": "DFlash"}
+
+
 def speculation_modes(info: dict, lookup=None, args=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation and Settings' About: MTP (its INFO mtp=), DFlash 2
     and the prompt lookup (its INFO lookup=).  Empty: drafting is off.  `args`, the engine's command: the Qwen engine
     loads its MTP block whatever Drafting says (INFO mtp=1), so the command says which drafter drafts - DFlash 2 in its
-    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off)."""
+    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off).  llama.cpp's
+    is its --spec-type."""
     def on(v):
         try:
             return float(v) > 0
@@ -2846,6 +2925,8 @@ def speculation_modes(info: dict, lookup=None, args=None) -> list:
         modes += ["MTP", "DFlash 2"] if "--draft-switch" in args and on(info.get("mtp")) else ["DFlash 2"]
     elif flag("--mtp-max-t") == "1":
         pass
+    elif flag("--spec-type"):
+        modes += [SPEC_NAMES.get(t, t) for t in flag("--spec-type").split(",") if t != "none"]
     elif on(info.get("mtp")):
         modes.append("MTP")
     lk = lookup if lookup is not None else info.get("lookup")
@@ -2980,6 +3061,7 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.looked: dict = {}                           # Add a model: the files looked at, by their source (inspect_model)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.chat_files = None                           # serve/chat_files.py: long chats kept on the SSD (set by main)
         # a MoE of an architecture the engine was not checked on: checked at its first load (serve/arch_check.py's Check,
         # set by main for mantissa-gemma4); arch_refused, the message every request gets once it failed
         self.arch_check = None
@@ -3091,7 +3173,7 @@ class Service:
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
-        template (or the suffix) writes are special tokens."""
+        template (or the suffix) writes are special tokens.  `suffix` may be a function of the rendered prompt."""
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
@@ -3111,6 +3193,8 @@ class Service:
             # written inside an open <think>.  Close it empty, the form a template writes for a past turn that did not
             # think.
             prompt += "</think>"
+        if callable(suffix):
+            suffix = suffix(prompt)
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
             turn_mark("encoded")
@@ -3529,6 +3613,46 @@ class Service:
     def awake_info(self) -> dict:
         """Settings > Chat defaults > Keep the PC awake while it answers: null where the system has no such thing."""
         return {"on": self.awake.on if self.awake.supported else None}
+
+    def set_chat_files(self, value) -> dict:
+        """Settings > Chat defaults > Disk space for chats: whole GB for the long chats kept on the SSD, 0 for none, at
+        once and for every model (serve/chat_files.py)."""
+        if self.chat_files is None:
+            raise ValueError("this server keeps no chats on the disk")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= chat_files.MAX_GB:
+            raise ValueError(f"send whole GB: 0 for none, up to {chat_files.MAX_GB}")
+        self._save_app_options({**self.app_options(), "chat_disk_gb": value})
+        self.chat_files.set_gb(value)
+        print(f"[mantissa] long chats on the disk: {f'up to {value} GB' if value else 'none'}", flush=True)
+        return self.chat_files_info()
+
+    def chat_files_info(self) -> dict:
+        """The same, as the page reads it: the limit and what the files take now; null where the server keeps none."""
+        return self.chat_files.about() if self.chat_files is not None else {"gb": None}
+
+    def start_chat_saver(self) -> None:
+        """The chats that ended an answer a while ago, saved while nothing runs (StrataEngine.save_chats); a request that
+        comes meanwhile goes first."""
+        if self.chat_files is None or not isinstance(self.engine, StrataEngine):
+            return
+
+        def loop():
+            while True:
+                time.sleep(2.0)
+                try:
+                    self.save_quiet_chats()
+                except Exception as e:  # noqa: BLE001 - tried again later; the thread keeps running
+                    print(f"[mantissa] saving a chat on the disk: {e}", flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def save_quiet_chats(self) -> None:
+        due = self.chat_files.due()
+        if not due or not self.engine.alive() or not self.fifo.acquire(blocking=False):
+            return
+        try:
+            self.engine.save_chats(due, waiting=self.fifo.waiting)
+        finally:
+            self.fifo.release()
 
     def set_awake(self, on) -> dict:
         if not isinstance(on, bool) or not self.awake.supported:
@@ -4203,11 +4327,13 @@ class Service:
             return bool(self.tune_state and self.tune_state.get("phase") in ("running", "saving", "cancelling"))
 
     def forget_chat(self, chat: str) -> None:
-        """A chat the page deleted: its folder of copies and the answers kept for it go too."""
+        """A chat the page deleted: its folder of copies, the answers kept for it and its file on the SSD go too."""
         jobs_forget_chat(chat)
         if self.workspaces is not None:
             self.workspaces.forget(chat)
         self.previews.forget(chat)
+        if self.chat_files is not None:
+            self.chat_files.forget(chat)
 
     def tuning_now(self) -> dict | None:
         """The tuning running, for the status every page shows: {"left_s": the seconds it still takes (None until its first
@@ -4685,7 +4811,11 @@ class Service:
             raise ValueError("Mantissa can't run it: " + "; ".join(v.get("problems") or ["no engine for it"]))
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
-        size = None if v.get("path") else v.get("size_gb")
+        picked = options.get("draft") if isinstance(options, dict) else None
+        size = (0 if v.get("path") else v.get("size_gb") or 0) + (0 if picked == "none" else v.get("drafter_gb") or 0) or None
+        if v["family"] == "moe" and picked == "mtp":     # (set up without it: its drafter alone)
+            size = next((m["gb"] for c in map(models.read, models.config_paths(self.models_root()))
+                         if mantissa_quants.config_key(c) == v["source"] and (m := models.mtp_to_get(c))), size)
         return self.pull_slot().start_add(v["source"], v["family"], cfg, size, options).snapshot()
 
     def delete_installed(self, name) -> dict:
@@ -5263,9 +5393,10 @@ class Service:
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
-        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
-        if cjk and writes_cjk(messages):            # (block_cjk, asked in CJK: the model told, so the bans don't
-            messages = with_cjk_note(messages)      #  surprise it; elsewhere the note made it answer in English)
+        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix).  With "block_cjk" (`cjk`) a
+        conversation about those languages keeps them (kwargs["_blocked"]["_cjk"], about_cjk).
+        "_call_now", a tool's name: the same as "_force_tool" in the middle of a turn, after its tools ran (_tool_loop):
+        the prompt so far stays word for word as the engine read it, the thinking level too."""
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -5277,7 +5408,8 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_start")}
+        now = kwargs.get("_call_now") if tools else None
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_call_now", "_start")}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
@@ -5289,17 +5421,9 @@ class Service:
             # holding it to a call needs a ban on that segment's token, which mantissa-ik2 has no logit bias for.)
             force = str(((tools[0] or {}).get("function") or tools[0] or {}).get("name") or "")
         if force is not None and tools:
-            # Qwen's form opens with <function=NAME>
-            if getattr(self.template, "inkling", False):
-                # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
-                # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
-                prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
-            elif getattr(self.template, "gemma4", False):
-                # Gemma 4: <|tool_call>call:NAME{...}, after the empty thinking channel its template writes with the
-                # thinking off; the parser reads it through Gemma4Rewriter
-                prefill = G4_CALL + "call:" + (force + "{" if force else "")
-            else:
-                prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
+            prefill = self._call_opening(force)
+        elif now:
+            prefill = self._call_opening(now)
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
                 kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
@@ -5316,12 +5440,16 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = MS_THINK + MS_THINK_END
         given["_prefill"] = prefill
-        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
-        if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
+        free = force is None and not now
+        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and free else None
+        if looping and tools and free and not loop_guard.answers_user(asked):   # (an answer to the user ends)
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if cjk and about_cjk(asked):
+            given["_blocked"] = {**(given["_blocked"] or {}), "_cjk": True}
+        suffix = (lambda prompt: self._shut_thinking(prompt) + prefill) if now else prefill
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, suffix))   # (Qwen3.x: the model's own ids)
         given["_start"] = self._note_start(messages, tools, kwargs, ids)
         self.embeddings.path = None
         media = media_of(messages)
@@ -5482,7 +5610,7 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated", len(ids) + max_new, len(ids) + room)
             max_new = room                  # a shorter completion beats a 400 (llama.cpp's way); room >= 1 here
-        thinking = kwargs.get("enable_thinking", True) is not False
+        thinking = kwargs.get("enable_thinking", True) is not False and not now
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -5490,6 +5618,28 @@ class Service:
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
         return ids, thinking, max_new
+
+    def _call_opening(self, name: str) -> str:
+        """A call to the tool `name` ("": any) as this model begins to write it, for the end of the prompt; run() gives
+        it to the parser."""
+        if getattr(self.template, "inkling", False):
+            # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
+            # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
+            return "<|message_model|>" + (name + "<|content_invoke_tool_json|>" if name else "")
+        if getattr(self.template, "gemma4", False):
+            # Gemma 4: <|tool_call>call:NAME{...} - in a new turn after the empty thinking channel its template writes
+            # with the thinking off; the parser reads it through Gemma4Rewriter
+            return G4_CALL + "call:" + (name + "{" if name else "")
+        if getattr(self.template, "mistral", False):
+            return MS_CALLS + (name + MS_ARGS if name else "")     # Mistral 5 Nano: [TOOL_CALLS]NAME[ARGS]{...}
+        return CALL_START + "\n" + (f"<function={name}>\n" if name else "")     # Qwen's form
+
+    def _shut_thinking(self, prompt: str) -> str:
+        """What closes the thinking a rendered prompt opens, in the form its template writes a past turn that did not
+        think: Qwen's <think>, two line ends, </think>, two line ends; Qwen4's <think></think>.  "" when it opens none."""
+        if not self._opens_thinking(prompt):
+            return ""
+        return "\n</think>\n\n" if prompt.endswith("\n") else "</think>"
 
     def chat_prompt(self, req: dict, api: str = "openai"):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
@@ -5812,8 +5962,8 @@ class Service:
     def _cjk_on(self, sampling) -> bool:
         """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
         where the engine applies it (cjk_supported).  With the model not loaded yet (--start-unloaded, Mantissa for
-        Windows) the engine has not said so: this request loads it, and its prompt is made before that - the note goes
-        with it, and the bans follow in run() once the engine has started and said it applies them."""
+        Windows) the engine has not said so: this request loads it, and the bans follow in run() once the engine has
+        started and said it applies them.  prepare() leaves a conversation about those languages alone (about_cjk)."""
         own = (sampling or {}).get("block_cjk")
         on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
         return bool(on) and (self.cjk_supported() or self.standby is not None)
@@ -6169,6 +6319,7 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        cjk_free = blocked.pop("_cjk", False)       # a conversation about Chinese, Japanese or Korean: no "block_cjk"
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
@@ -6296,7 +6447,7 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
-                if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
+                if (sampling or {}).get("block_cjk") is True and not cjk_free and self.cjk_supported():
                     sampling = self.with_cjk_block(sampling, in_think)
                 # response_format json_object / json_schema with no reasoning first: the answer is JSON from its first
                 # token, where DFlash 2 drafts best (the engine reads it with Drafting Auto only)
@@ -7494,10 +7645,13 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
     watch = getattr(hub, "watch", None)                  # what looks for orders in outside text (serve/injection.py)
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
+    note_now = False                                     # this round is a line in the work note, asked for (worknote.Track)
     thought, clock = None, None                          # every round's reasoning tokens and timings, summed
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
+        if note_now:
+            max_new = min(max_new, worknote.MAX_CALL)
         for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel):
             if kind == "done":
                 done = x
@@ -7512,6 +7666,8 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                     continue                             # its argument pieces are not streamed to the client
                 if ev.kind == "tool_call":
                     own_calls += 1
+                elif note_now:                           # (its words around the call: neither shown nor kept)
+                    continue
                 elif ev.kind == "content":
                     text.append(ev.text)
                     if hush:
@@ -7526,6 +7682,14 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             thought = (thought or 0) + done["reasoning_tokens"]
         clock = add_timings(clock, done.get("timings"))
         hush = False
+        if (note_now and not own_calls and not cancel.is_set()
+                and (done["finish"] == "length" or done["finish"] == "stop" and not calls)):
+            note_now = False                             # (no whole call came of it: the job goes on without)
+            for c in calls:
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                              "chars": 0, "truncated": False, "ms": 0}
+            kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling)
+            continue
         if (agent is not None and not calls and not own_calls and done["finish"] in ("stop", "length")
                 and not cancel.is_set()):
             fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
@@ -7540,11 +7704,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                                  **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
                 messages.append({"role": "user", "content": note})
                 hush = kind_ == "plan"
-                kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
-                sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
-                                                     cjk=svc._cjk_on(sampling))
-                sampling = {**(sampling or {}), "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling)
                 continue
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
         if run_them and max_rounds and rounds >= max_rounds:
@@ -7605,7 +7765,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
                           **({"plan": r["plan"]} if r.get("plan") else {}),      # update_plan's steps (serve/agent.py)
                           **({"worknote": r["worknote"]} if r.get("worknote") else {})}   # what it adds to the work note
-            if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
+            if agent is not None and not note_now and agent.repeat(c.name, c.arguments, r["text"]):
                 stuck = agent_mod.stuck_note()           # (the module's: `agent` is the turn's)
                 results[-1] = f"{results[-1]}\n\n{stuck}"
                 yield "mcp", {"event": "stuck", "id": c.id, "name": c.name, "note": stuck}
@@ -7614,11 +7774,14 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             break
         if asks_note:
             break
+        note_now = False
         if agent is not None:
             note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
             if agent.note is not None:                   # (how full the context is: the results at 4 characters a token)
                 full = len(ids) + done["completion_tokens"] + sum(map(len, results)) // 4
                 more = agent.note.after_round([c.name for c in calls], full / max(1, svc.engine.max_context or 0))
+                # (the model's next words are the call, unless its rounds are over)
+                note_now = agent.note.asked and not (max_rounds and rounds >= max_rounds)
                 note = "\n\n".join(x for x in (note, more) if x)
             if note:
                 results[-1] = f"{results[-1]}\n\n{note}"
@@ -7628,6 +7791,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                     yield "mcp", {"event": "plan", "plan": agent.plan}
         sent = mail.drain() if mail is not None else []
         if sent:                                         # the user's messages, read with the last result
+            note_now = False                             # (they come before the note)
             results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t, _ in sent])}"
             found = [f for _, t, typed in sent for f in watch.message(t, typed)] if watch is not None else []
             if found:
@@ -7643,17 +7807,30 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
         # is only at the top of the prompt); at the end of the last result, so what came before stays cached
         results = results[:-1] + [results[-1] + LANGUAGE_AGAIN] if results else results
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
-        # a required tool call applies to the first answer only: after the tools ran, the model answers freely
-        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked", "_start")}
-        sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
-                                             cjk=svc._cjk_on(sampling))
-        sampling["_blocked"] = kw.get("_blocked")
-        sampling["_think_resume"] = kw.get("_think_resume")
+        kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling,
+                                                           worknote.TOOL if note_now else None)
+        note_now = note_now and "_prefill" in sampling   # (llama.cpp's own server: only the line under the result asks)
     # (the whole answer's counts, not its last round's: "Thought for 10 min" over 17 tools is not 183 tokens)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids),
                    **({"reasoning_tokens": thought} if thought is not None else {}),
                    **({"timings": clock} if clock else {})}
+
+
+def _next_round(svc, messages, tools, kw, max_req, sampling, call=None):
+    """The next round of an answer under way: (kw, sampling, ids, thinking, max_new) for Service.run.  A required tool
+    call applies to the first round only: after the tools ran, the model answers freely - or makes the call to the tool
+    `call` at once (Service.prepare's "_call_now")."""
+    mine = ("_force_tool", "_call_now", "_prefill", "_blocked", "_start", "_think_resume")
+    kw = {k: v for k, v in kw.items() if k not in mine}
+    sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
+    if call:
+        kw["_call_now"] = call
+    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                         cjk=svc._cjk_on(sampling))
+    if call and kw.get("_prefill"):
+        sampling["_prefill"] = kw["_prefill"]
+    sampling["_blocked"], sampling["_think_resume"] = kw.get("_blocked"), kw.get("_think_resume")
+    return kw, sampling, ids, thinking, max_new
 
 
 def add_timings(a: dict | None, b: dict | None) -> dict | None:
@@ -9426,6 +9603,10 @@ def make_handler(svc: Service):
             elif path == "/api/keep-awake":
                 if self._authorized():
                     self._json(200, svc.awake_info())
+            elif path == "/api/chat-files":
+                # Settings > Chat defaults > Disk space for chats: the limit, and what the files take
+                if self._authorized():
+                    self._json(200, svc.chat_files_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -9655,7 +9836,7 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
-                if path in ("/api/idle-unload", "/api/keep-awake"):
+                if path in ("/api/idle-unload", "/api/keep-awake", "/api/chat-files"):
                     body = self._body()
                     if not self._own_page("this can be changed"):
                         return
@@ -9663,6 +9844,7 @@ def make_handler(svc: Service):
                         req = json.loads(body or b"{}")
                         req = req if isinstance(req, dict) else {}
                         out = (svc.set_idle_unload(req.get("seconds")) if path == "/api/idle-unload" else
+                               svc.set_chat_files(req.get("gb")) if path == "/api/chat-files" else
                                svc.set_awake(req.get("on")))
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -9966,7 +10148,7 @@ def make_handler(svc: Service):
                         raise ValueError("This system has no file picker. Paste the path instead.")
                     out = {"path": pick_path.model(str(req.get("start") or ""))}
                 elif what == "add":
-                    out = {"pull": svc.add_model(req.get("source"))}
+                    out = {"pull": svc.add_model(req.get("source"), req.get("options"))}
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
             except (TypeError, ValueError, OSError) as e:
@@ -10159,6 +10341,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
+            # (the web app's saved chats: the engine may keep a long one on the SSD, serve/chat_files.py)
+            req["_chat"] = None if req["_private"] else chat_files.name_of(req.get("strata_keep"))
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False),
@@ -10230,7 +10414,8 @@ def make_handler(svc: Service):
             if note_ask:
                 if helper is None or helper.note is None:
                     raise ValueError("strata_note_ask needs strata_note, and a chat with its tools on")
-                messages = worknote.ask_messages(messages)
+                helper.note.asked = helper.note.whole = True
+                messages = worknote.ask_messages(messages, req["strata_note"])
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")
@@ -11136,6 +11321,8 @@ def open_transcript(cfg: dict) -> None:
 
 
 def main() -> int:
+    global OPENING_PAGE
+    utf8_output()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mantissa", "maya", "strata"], default="mock")   # (maya, strata: the old names, for older scripts)
     ap.add_argument("--config", help="mantissa engine config (JSON: exe, args, cwd, tokenizer, model_name), "
@@ -11174,6 +11361,7 @@ def main() -> int:
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args()
+    OPENING_PAGE = a.open
     stop = threading.Event()
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     if a.engine in ("maya", "strata"):
@@ -11247,11 +11435,16 @@ def main() -> int:
     if "reasoning_effort" not in cfg and cfg is not own_cfg:   # (the model's own level, whichever engine runs it)
         cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(own_cfg)[1])
     cfg = checked_config_effort(cfg, template, a.engine == "mantissa")
+    kept_chats = None
     if a.engine == "mantissa":
         if not cfg:
             ap.error("--engine mantissa needs --config")
         vision = None
         env = child_env(cfg)
+        # the long chats' files, for the engines that keep them (serve/chat_files.py): a folder for each run config
+        kept_chats = chat_files.ChatFiles(
+            Path(env.get("MANTISSA_CHAT_DIR") or Path(a.config).resolve().with_name("chat-memory")), Path(a.config).stem)
+        env["MANTISSA_CHAT_DIR"] = str(kept_chats.folder)
         learned = learned_experts_env(cfg, a.config, env)   # (the cache starts where the last run's ended)
         if learned:
             env.update(learned)
@@ -11448,6 +11641,12 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    if kept_chats is not None:
+        kept_chats.set_gb(chat_files.limit_of(svc.app_options().get("chat_disk_gb")))
+        svc.chat_files = kept_chats
+        if isinstance(engine, StrataEngine):
+            engine.chat_files = kept_chats
+            svc.start_chat_saver()
     svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
     svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
@@ -11519,6 +11718,7 @@ def main() -> int:
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open:
         open_page(page)
+        OPENING_PAGE = False                            # (a model loaded later: the page is open already)
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

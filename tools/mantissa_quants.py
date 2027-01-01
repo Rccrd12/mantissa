@@ -152,13 +152,19 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 # Gyro-M-fast / Gyro-L-fast, 2026-12-27: M writes faster than GSQ-RCO IQ3_XXS on the 8 GB laptop but is further from
 # UD-Q4_K_XL on prose (bench/kld.md: 0.223 against 0.120 nats in English, 0.407 against 0.239 in Italian), Riccardo's
 # choice: GSQ-RCO stays the recommended one; L's speed and distance not measured
-# the other seven GSQ-RCO files and Gyro-M / Gyro-L, 2026-12-28: every type in their headers has a kernel here; none run
+# UD-Q2_K_XL in Dynamic v3.5, 2026-12-29 and 31, on the 8 GB laptop with 32 GB of RAM: closer to UD-Q4_K_XL than GSQ-RCO
+# IQ3_XXS (docs/MODELS.md), as fast on Italian questions and about 8% slower on code.  Riccardo's choice: GSQ-RCO stays the
+# recommended one, this one is listed with a line on its bits (QWEN4_NOTES)
+# GSQ-RCO Q4_K_S, 2026-12-31, there too: 10% slower than IQ3_XXS on Italian questions, 22% on code, 2.5 GiB of RAM free
+# against 6.0 on an idle PC and next to none with 3 GiB more of programs open
+# the other six GSQ-RCO files and Gyro-M / Gyro-L, 2026-12-28: every type in their headers has a kernel here; none run
 QWEN4_NOT_RUN = frozenset({"qwen4-35b-gyro-m", "qwen4-35b-gyro-l", "qwen4-35b-gsq-iq2_s", "qwen4-35b-gsq-q2_k_xl",
-                           "qwen4-35b-gsq-q3_k_xxs", "qwen4-35b-gsq-iq3_s", "qwen4-35b-gsq-q3_k", "qwen4-35b-gsq-q3_k_xl",
-                           "qwen4-35b-gsq-q4_k_s"})
+                           "qwen4-35b-gsq-q3_k_xxs", "qwen4-35b-gsq-iq3_s", "qwen4-35b-gsq-q3_k", "qwen4-35b-gsq-q3_k_xl"})
 QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RUN | {
-    "qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
+    "qwen4-35b-gsq-q4_k_s", "qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
     "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl", "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"}
+# what the Models page says beside a quant whose name misleads: {key: a short fragment}
+QWEN4_NOTES = {"qwen4-35b-q2_k_xl": "3-4 bit experts, more precise"}
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {key: "ISTA-DASLab" if quant.startswith("GSQ") else "AgentionAI" for key, quant in QWEN4_QUANTS.items()
                 if quant.startswith(("GSQ", "Gyro"))}
@@ -188,13 +194,16 @@ QWEN4_EXTERNAL: set = set()
 QWEN4_FOLDERS: dict = {}
 # Another model of the Qwen4 engine's architecture (qwen4exp) added the same way: Qwen3.8-Flash-Next, 48 layers of 512
 # experts.  Its own model on the Models page - its config (config_stem), its served name (qwen_model_id), its drafter
-# (QWEN_MTP_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters and image encoder are sized for Qwen4.
+# (QWEN_MTP_MANIFESTS), its image encoder (QWEN_VISION_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters
+# and image encoder are sized for Qwen4.
 # What tells them apart is the file's shape (QWEN4_SHAPE); its manifest's "model" names it, its quants by their keys
 QWEN4_NAME, QWEN4_ID = "Qwen4-35B-A3B", "qwen4-35b-a3b"
 QWEN4_SHAPE = {"layers": 40, "experts": 256}       # (40 decoder layers, 256 routed experts)
 QWEN4_MODELS: dict = {}
 # its MTP layer where the model's files have none (tools/qwen/<manifest>: a GGUF of the layer alone), by model
 QWEN_MTP_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_mtp.json"}
+# its image encoder, the same for every quant (tools/qwen/<manifest>), by model
+QWEN_VISION_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_vision.json"}
 
 
 # The files of the setup's lists nobody ran with Mantissa yet: the Models page says "Not tested" on them, as on every file

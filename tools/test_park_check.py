@@ -37,6 +37,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Fake.seen.append(body)
+        if self.path == "/models/unload":
+            return self._json({"success": True})
         n = sum(len(m["content"]) for m in body["messages"])
         self._json({"choices": [{"message": {"content": f"answer {n}{Fake.salt}"}}],
                     "usage": {"prompt_tokens": n // 3, "prompt_tokens_details": {"cached_tokens": n // 6}},
@@ -74,6 +76,18 @@ class ParkCheckTest(unittest.TestCase):
         self.assertEqual(a2["messages"][:2], a1["messages"])             # A2 goes on from A1 ...
         self.assertEqual(a2["messages"][2], {"role": "assistant", "content": out["requests"]["A1"]["text"]})
         self.assertEqual(out["requests"]["A2"]["cached"], sum(len(m["content"]) for m in a2["messages"]) // 6)
+
+    def test_unload_instead_of_b(self):
+        # --unload: the conversation comes back from its file on the SSD (serve/chat_files.py)
+        live, ssd = self.run_once("live.json"), str(Path(self.dir.name) / "ssd.json")
+        Fake.seen.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pc.main(["run", "--unload", "--url", self.url, "--out", ssd, "--sys-tokens", "300",
+                                      "--turn-tokens", "100", "--max-tokens", "16"]), 0)
+            self.assertEqual(pc.main(["compare", live, ssd]), 0)
+        a1, un, a2 = Fake.seen
+        self.assertEqual((un, a1["strata_keep"]), ({}, a2["strata_keep"]))
+        self.assertEqual(list(json.loads(Path(ssd).read_text())["requests"]), ["A1", "A2"])
 
     def test_compare_same_and_different(self):
         one, two = self.run_once("1.json"), self.run_once("2.json")

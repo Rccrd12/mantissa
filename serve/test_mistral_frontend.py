@@ -219,6 +219,24 @@ class ThinkingOff(unittest.TestCase):
         self.assertEqual((content, reasoning), ("Hello!", "Greet."))
 
 
+class RequiredCall(unittest.TestCase):
+    def test_it_opens_in_its_own_form(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "chat_template.jinja").write_text(TEMPLATE, encoding="utf-8")
+            tok = MsTok()
+            for choice, opens, says in (({"type": "function", "function": {"name": "get_weather"}}, "[TOOL_CALLS]get_weather[ARGS]", '{"city": "Rome"}'),
+                                        ("required", "[TOOL_CALLS]", 'get_weather[ARGS]{"city": "Rome"}')):
+                eng = Scripted(tok, says)
+                svc = Service(eng, tok, ChatTemplate(Path(d) / "chat_template.jinja"))
+                msgs, tools, kw = openai_to_messages({"messages": [{"role": "user", "content": "Hi"}], "tool_choice": choice, "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]})
+                ids, thinking, max_new = svc.prepare(msgs, tools, kw, 200)
+                got = [x.call for kind, x in svc.run(ids, thinking, tools, max_new, {"_prefill": kw["_prefill"]}, threading.Event())
+                       if kind == "event" and x.kind == "tool_call"]
+                self.assertTrue(tok.decode(eng.prompts[0]).endswith("[INST]Hi[/INST]" + opens), tok.decode(eng.prompts[0]))
+                self.assertEqual([(c.name, c.arguments) for c in got], [("get_weather", {"city": "Rome"})])
+
+
 class MistralPictures(unittest.TestCase):
     def test_pictures_with_the_encoder(self):
         """The prompt's one [IMG] a picture becomes one [IMG] per row of the encoder and [IMG_END] (Pixtral's form,

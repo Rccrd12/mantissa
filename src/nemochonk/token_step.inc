@@ -189,12 +189,12 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && env_on("NEMO_DIRECT", false) && !incoming.open(exp_files, INCOMING, slot_bytes))
-            std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
+        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, slot_bytes))
+            std::fprintf(stderr, "nemochonk: no reads past the file cache\n");
     }
 
-    // ---- NEMO_DIRECT=1: the experts only the file has, read past the system's file cache (incoming.hpp).  Off: faster in
-    // the bench, slower here, 2.4 ms a layer against 0.9 on the laptop
+    // ---- NEMO_DIRECT: the experts only the file has, read past the system's file cache (incoming.hpp), a matrix at a time,
+    // once nothing maps the file (file_unmap)
     strata::moe::Incoming incoming;
     static constexpr int INCOMING = 48;   // (more than a layer of a step picks)
     // a slot for expert e of layer l, the m-th with experts, held for its job; -1: none
@@ -586,12 +586,12 @@
             if (const uint8_t* p = incoming.wait(j.slot, dn, at, n, g4cpu::rest_turn)) return p;
         thread_local strata::moe::FileReads rd;
         thread_local std::vector<uint8_t> room;
-        if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1);
+        if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1, unmapped);
         if (room.size() < n + 64) room.resize(n + 64);   // (the products' loads may end past the last row)
         const uint64_t from = dn ? l.dn_foff + (uint64_t) e * l.dn_bytes : l.up_foff + (uint64_t) e * l.up_bytes;
-        if (!rd.read(0, l.exp_file, from + at, room.data(), n))
-            return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
-        return room.data();
+        if (rd.read(0, l.exp_file, from + at, room.data(), n)) return room.data();
+        if (!l.host_up) die("the model's file can't be read any more");
+        return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
     }
     // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: the pieces to ask of the disk, then the
     // experts that are in RAM, then those that aren't (last in jobs).  Of each kind every up product's rows, then the
@@ -699,6 +699,7 @@
             const Layer& l = L[li];
             const int* where = tok.where.data() + (size_t) m * n_expert;
             int ne = 0, np = 0, brought = 0;
+            const long from_file = tok.from_file;
             const size_t m0 = tok.missed.size();
             const auto miss = [&](int e) {   // (once, whichever rows picked it)
                 const std::pair<int, int> x(li, e);
@@ -783,7 +784,7 @@
             }
             look_ahead();
             store.brought_n += brought;
-            if (store.on && ne + brought > 0) store_waited(m, ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess);
+            if (store.on && ne + brought > 0) store_waited(m, ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess, tok.from_file != from_file);
             std::atomic_thread_fence(std::memory_order_release);
             tok.go[m * FLAG] = seq;
             longest = std::max(longest, now_s() - t_lane);

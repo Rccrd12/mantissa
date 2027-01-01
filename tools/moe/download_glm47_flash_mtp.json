@@ -1,0 +1,17 @@
+{
+ "_": "GLM-4.7-Flash's MTP layer alone (blk.47), a GGUF in Q8_0: the published quants of the model leave the layer out, and mantissa-gemma4 drafts with this file beside any of them (--mtp-nextn). 17 of its matrices were compared on 2026-12-31 with model.layers.47 of zai-org/GLM-4.7-Flash: they differ by 0.5 to 0.9%, Q8_0's rounding, and the router not at all. \"revision\" is the commit it was checked at; its sha256 is the Hugging Face API's LFS oid.",
+ "name": "GLM-4.7-Flash-MTP",
+ "model": "GLM-4.7-Flash",
+ "repo": "jacek2024/GLM-4.7-Flash-MTP-GGUF",
+ "revision": "06c258bde4d7bb935cd29153eca37ecfac444692",
+ "folder": "",
+ "license": "MIT",
+ "about": "the MTP layer of GLM-4.7-Flash, Q8_0",
+ "fits": {"architecture": "deepseek2", "layers": 47, "embedding_length": 2048, "expert_count": 64, "name": "glm47flash"},
+ "files": {
+  "GLM-4.7-Flash-MTP-only-Q8_0.gguf": [
+   2041862912,
+   "017177ae5ccdaa57412f92c580ed0e84f6fac39b513384f4e97b3b10f02890f4"
+  ]
+ }
+}

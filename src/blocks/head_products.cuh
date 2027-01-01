@@ -29,10 +29,28 @@ template <int NT, int PW>
 __global__ void k_by_head(const float* __restrict__ x, size_t x_tok, size_t x_head, const uint8_t* __restrict__ w, int rows,
                           int cols, float* __restrict__ y, size_t y_tok, size_t y_head, int H, int T, float* __restrict__ turn,
                           int rope, const double2* __restrict__ tab, int neox) {
-    STRATA_PDL_ENTRY();
+    STRATA_PDL_WEIGHTS_FIRST();
     constexpr int RW = 32 / PW, U = kRows / (8 * RW);
     const int nb = (rows + kRows - 1) / kRows, tid = threadIdx.x, t0 = blockIdx.y * NT;
-    if ((int) blockIdx.x >= H * nb) {
+    const bool turns = (int) blockIdx.x >= H * nb;
+    const int h = blockIdx.x / nb, r0 = blockIdx.x % nb * kRows, lane = tid & 31, k = lane & (PW - 1);
+    const int first = r0 + (tid >> 5) * RW + lane / PW;   // this thread's rows: first + 8 RW u
+    const bool on = 16 * k < cols;
+    const uint4* codes = reinterpret_cast<const uint4*>(w);
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(w + scales_at((size_t) H * rows * cols));
+    const uint4 none = {0u, 0u, 0u, 0u};
+    uint4 c[U];
+    uint16_t d[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {   // (while the kernel before this one ends)
+        const int r = first + 8 * RW * u;
+        const size_t at = ((size_t) h * rows + r) * (cols / 16) + k;
+        const bool ok = !turns && on && r < rows;
+        c[u] = ok ? kernels::pdl::early(codes + at) : none;
+        d[u] = ok ? kernels::pdl::early(scales + at / 2) : (uint16_t) 0;
+    }
+    STRATA_PDL_ENTRY();
+    if (turns) {
         const int h = blockIdx.x - H * nb, half = rope / 2;
         for (int j = tid; j < half * NT; j += blockDim.x) {
             const int i = j % half, t = t0 + j / half;
@@ -46,10 +64,6 @@ __global__ void k_by_head(const float* __restrict__ x, size_t x_tok, size_t x_he
         }
         return;
     }
-    const int h = blockIdx.x / nb, r0 = blockIdx.x % nb * kRows, lane = tid & 31, k = lane & (PW - 1);
-    const int first = r0 + (tid >> 5) * RW + lane / PW;   // this thread's rows: first + 8 RW u
-    const bool on = 16 * k < cols;
-    const uint4 none = {0u, 0u, 0u, 0u};
     const float4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
     float4 xs[NT][4];
 #pragma unroll
@@ -57,22 +71,10 @@ __global__ void k_by_head(const float* __restrict__ x, size_t x_tok, size_t x_he
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             xs[t][j] = on && t0 + t < T ? reinterpret_cast<const float4*>(x + (t0 + t) * x_tok + h * x_head)[4 * k + j] : zero;
-    const uint4* codes = reinterpret_cast<const uint4*>(w);
-    const __half* scales = reinterpret_cast<const __half*>(w + scales_at((size_t) H * rows * cols));
-    uint4 c[U];
-    __half d[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
         const int r = first + 8 * RW * u;
-        const size_t at = ((size_t) h * rows + r) * (cols / 16) + k;
-        const bool ok = on && r < rows;
-        c[u] = ok ? codes[at] : none;
-        d[u] = scales[ok ? at / 2 : 0];
-    }
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-        const int r = first + 8 * RW * u;
-        const float scale = __half2float(d[u]);
+        const float scale = __half2float(*reinterpret_cast<const __half*>(&d[u]));
         float v[16];
 #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = code(c[u], i);
