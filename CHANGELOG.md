@@ -15,7 +15,7 @@ drafter by itself: in the model's own file, beside it, in its repository, or in 
 Qwen3.5-4B at 191 instead of 94. The tuning for your PC turns it off where the model is faster without, and the Models page
 has the switch.
 
-## 2.2.2 (2026-12-31)
+## 2.2.2 (2027-01-01)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
 32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s with Drafting off and from 35 to 50 with it, and
