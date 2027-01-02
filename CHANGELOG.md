@@ -15,6 +15,9 @@ drafter by itself: in the model's own file, beside it, in its repository, or in 
 Qwen3.5-4B at 191 instead of 94. The tuning for your PC turns it off where the model is faster without, and the Models page
 has the switch.
 
+**Mistral 5 Nano can keep on the card an expert it brought in for one token**, instead of sending it over PCIe a second time.
+`NEMO_STAY=1` turns it on. It is off because its speed hasn't been measured on any card yet.
+
 ## 2.2.2 (2027-01-01)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and

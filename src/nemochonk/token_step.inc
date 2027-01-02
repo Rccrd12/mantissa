@@ -46,6 +46,7 @@
         // on the GPU
         nemo::TokRow* row = nullptr;                               // [GRAPH_T]
         int* share = nullptr;                                      // [TOK_LAYERS] TokIn's
+        int2* stay = nullptr;                                      // [TOK_STAY] TokIn's, those a layer took out (expert_stay.inc)
         int* tab = nullptr;                                        // [moe][n_expert] an expert's slot, -1: not in the cache
         const unsigned char** slot_at = nullptr;                   // [n_slots] where they start
         float* bias = nullptr;                                     // [moe][n_expert]
@@ -65,7 +66,7 @@
         std::vector<cudaGraphExec_t> graphs[5][2][2];              // [rows][the attention reads the indexer's positions only][every_score]
         unsigned seq = 0;
         // the host's copy of the table, and the expert each slot is in it for
-        std::vector<int> where, key, touched;
+        std::vector<int> where, key, touched, sent;                // (sent: the whole table as the GPU has it)
         std::vector<std::pair<int, int>> missed;                   // (layer, expert) the last step computed on the CPU
         std::vector<unsigned> asked;                               // [moe * n_expert] the step an absent expert was last asked of the file
         long steps = 0;
@@ -189,6 +190,7 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
+        stay_init();
         if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, slot_bytes))
             std::fprintf(stderr, "nemochonk: no reads past the file cache\n");
     }
@@ -380,8 +382,8 @@
         const int nm = (int) tok.moe.size();
         const size_t sst = (size_t) n_stream * E;
         if (m == 0) {
-            nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, tok.share, streams_b, T,
-                                                                n_stream, E);
+            nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, tok.share,
+                                                                stays() ? tok.stay : nullptr, streams_b, T, n_stream, E);
         } else {
             Layer& l = L[tok.moe[m - 1]];
             nemo::k_tok_sum<<<T, 256, 0, s>>>(tok.row, tok.d_go + (m - 1) * FLAG, tok.d_held + (m - 1) * FLAG, tok.d_src, tok.e_dn, tok.d_yh, tok.wts, l.routed_norm, acc_b, n_used, latent, eps);
@@ -413,7 +415,8 @@
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
         nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
-                                           store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, store.on ? tok.later : nullptr, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
+                                           store.d_at, tok.share + m, store.room, slot_bytes, store.from, store.into,
+                                           stays() ? tok.stay : nullptr, l.cls, tok.at, store.on ? tok.later : nullptr, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
                                            lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && m + 1 < nm) {
             tok_route(L[tok.moe[m + 1]].router, T);
@@ -492,7 +495,7 @@
             for (size_t i = 0; i < n; ++i) out[L[c[i].first].cls].emplace_back();   // (the sizes asked for)
             for (auto& v : out) v.resize(v.empty() ? 0 : 1);
             for (int i = 0; i < n_slots - lent; ++i)
-                if (auto& v = out[slot_cls[i]]; !v.empty() && !adm_busy[i] && !shut(i))
+                if (auto& v = out[slot_cls[i]]; !v.empty() && !adm_busy[i] && !shut(i) && !stay_kept(i))
                     v.emplace_back(slot_freq(i), slot_key[i] < 0 ? 0 : slot_used[i] + 1, i);
             std::vector<size_t> next(out.size(), 1);
             for (auto& v : out)
@@ -544,14 +547,18 @@
             tok.where[e] = i;
             ch.push_back(e);
         }
+        stay_flags(ch);
+        const auto sent = [&](int e) { return tok.where[e] - (stays() && stay.may[e] ? nemo::TOK_STAYS : 0); };
         std::sort(ch.begin(), ch.end());
         ch.erase(std::unique(ch.begin(), ch.end()), ch.end());
         if ((int) ch.size() > DELTAS) {
-            CK(cudaMemcpyAsync(tok.tab, tok.where.data(), tok.where.size() * 4, cudaMemcpyHostToDevice, s));
+            tok.sent.resize(tok.where.size());
+            for (int e = 0; e < (int) tok.sent.size(); ++e) tok.sent[e] = sent(e);
+            CK(cudaMemcpyAsync(tok.tab, tok.sent.data(), tok.sent.size() * 4, cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
             ch.clear();
         }
-        for (size_t i = 0; i < ch.size(); ++i) tok.delta[i] = {ch[i], tok.where[ch[i]]};
+        for (size_t i = 0; i < ch.size(); ++i) tok.delta[i] = {ch[i], sent(ch[i])};
         tok.in->n_delta = (int) ch.size();
     }
 
@@ -680,6 +687,7 @@
         tok.in->pos = p;
         tok.in->seq = seq;
         store_shares(tok.in->share, T);
+        stay_offer();
         input_rows(toks, T, p, tok.rows, E);
         lap(tl.start);
         LaneJob jobs[GRAPH_T * nemo::TOK_USED];
@@ -745,6 +753,10 @@
                     jobs[j].t[jobs[j].n] = t;
                     jobs[j].out[jobs[j].n++] = src = np++;
                 }
+            if (stays())
+                for (int t = 0; t < T; ++t)
+                    for (const int at : pub[t].stay)
+                        if (at >= 0) stay.came.push_back({li, pub[t].ids[at >> 24], at & 0xFFFFFF});
             if (ne > 0) {
                 std::stable_partition(jobs, jobs + ne, [](const LaneJob& j) { return j.slot < 0; });
                 std::vector<std::pair<const void*, size_t>> r;
@@ -795,6 +807,7 @@
         pos = p + T;
         // (the next step's cache, while the GPU works on the output head)
         adm_poll(true);
+        stay_step();
         store_step();
         tok_admit();
         tok_table();

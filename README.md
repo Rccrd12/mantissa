@@ -210,7 +210,7 @@ The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com
 
 The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
 
-Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT).
+Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT). Keeping on the card an expert that was brought in for one token is an idea of [PhorelStrata](https://github.com/phorel/phorelstrata)'s (MIT).
 
 Keeping what a long chat has read on the SSD is an idea of [nimblechonk](https://github.com/hamb1y/nimblechonk) by hamb1y (MIT); no code of it is used.
 

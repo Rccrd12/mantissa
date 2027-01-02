@@ -67,17 +67,20 @@ static std::vector<nemo::TokRow> rows_at(int p, int T, unsigned seq) {
 static void test_begin() {
     const int T = 2, S = 3, E = 300;
     const auto in_rows = rnd((size_t) T * E);
-    nemo::TokIn in{77, 5, 3, {}};
+    nemo::TokIn in{77, 5, 3, {}, {}};
     std::iota(in.share, in.share + nemo::TOK_LAYERS, 1);
+    for (int i = 0; i < nemo::TOK_STAY; ++i) in.stay[i] = {100 + i, i % 3};
+    std::vector<int2> stay(nemo::TOK_STAY);
     std::vector<int> share(nemo::TOK_LAYERS);
     const std::vector<int2> delta = {{4, 9}, {0, -1}, {7, 2}, {1, 1}};   // (the last one past n_delta)
     std::vector<int> tab(8, -1), want = {-1, -1, -1, -1, 9, -1, -1, 2};
     tab[0] = 3;
     std::vector<nemo::TokRow> row(T);
     Floats st((size_t) T * S * E);
-    launch(3, 1, 256, [&] { nemo::k_tok_begin(&in, in_rows.data(), delta.data(), row.data(), tab.data(), share.data(), st.data(), T, S, E); });
+    launch(3, 1, 256, [&] { nemo::k_tok_begin(&in, in_rows.data(), delta.data(), row.data(), tab.data(), share.data(), stay.data(), st.data(), T, S, E); });
     CHECK(tab == want);
     CHECK(std::equal(share.begin(), share.end(), in.share));
+    CHECK(std::equal(stay.begin(), stay.end(), in.stay, [](const int2& a, const int2& b) { return a.x == b.x && a.y == b.y; }));
     CHECK(row[1].pos == 78 && row[1].n == 79 && row[1].seq == 5 && row[0].pos == 77);
     bool same = true;
     for (int t = 0; t < T; ++t)
@@ -101,7 +104,7 @@ static void test_pick() {
         slots.push_back((const unsigned char*) (0x1000 + i * i * 256));
         ram.push_back((const unsigned char*) (0x100000000 + i * i * 256));
     }
-    std::vector<const unsigned char*> from((size_t) T * nemo::TOK_OWN);
+    std::vector<const unsigned char*> from((size_t) T * nemo::TOK_OWN), into(from.size());
     for (int kind = 0; kind < 4; ++kind) {
         const int on_logits = kind & 1;
         const unsigned char* room = kind & 2 ? (const unsigned char*) 0x800000 : nullptr;   // (nullptr: no pinned RAM)
@@ -112,7 +115,7 @@ static void test_pick() {
         Floats wts((size_t) T * used), h_lat((size_t) T * m);
         std::vector<nemo::TokPub> pub(T);
         launch(T, 1, 256, [&] {
-            nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, from.data(), at.data(),
+            nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, from.data(), into.data(), nullptr, 0, at.data(),
                              apart ? later.data() : nullptr, wts.data(), n, used, 1.5f, 1, on_logits, row.data(), lat.data(), m, h_lat.data(), pub.data());
         });
         CHECK(same_bits(h_lat, lat));
@@ -141,7 +144,7 @@ static void test_pick() {
                 const unsigned char* want = tab[e] < 0 ? nullptr : slots[tab[e]];
                 if (tab[e] < -1 && k < most) {
                     want = room + (t * nemo::TOK_OWN + k) * 100;
-                    where &= from[(size_t) t * nemo::TOK_OWN + k] == ram[-2 - tab[e]];
+                    where &= from[(size_t) t * nemo::TOK_OWN + k] == ram[-2 - tab[e]] && into[(size_t) t * nemo::TOK_OWN + k] == want;
                     bits |= 1u << i;
                     ++k;
                     if (apart) std::swap(at[(size_t) t * used + i], later[(size_t) t * used + i]);
@@ -150,6 +153,7 @@ static void test_pick() {
             }
             for (int j = k; j < nemo::TOK_OWN; ++j) where &= from[(size_t) t * nemo::TOK_OWN + j] == (room ? nullptr : slots[0]);
             CHECK(pub[t].own == bits);
+            CHECK(std::all_of(pub[t].stay, pub[t].stay + nemo::TOK_OWN, [](int s) { return s == -1; }));
             CHECK(!room || share < 256 || t != 1 || k > 1);
             CHECK(ids);
             CHECK(w);
@@ -164,12 +168,14 @@ static void test_pick() {
     std::vector<uint4> pinned(3 * slot / 16), vram((size_t) 2 * nemo::TOK_OWN * slot / 16);
     for (size_t i = 0; i < pinned.size(); ++i) pinned[i].x = pinned[i].w = (unsigned) i + 1, pinned[i].y = pinned[i].z = 7;
     for (uint4& v : vram) v.x = v.y = v.z = v.w = 0;
-    std::vector<const unsigned char*> take((size_t) 2 * nemo::TOK_OWN, nullptr);
+    std::vector<const unsigned char*> take((size_t) 2 * nemo::TOK_OWN, nullptr), to(take.size());
+    for (size_t i = 0; i < to.size(); ++i) to[i] = (const unsigned char*) vram.data() + i * slot;
+    std::swap(to[1], to[7]);   // (the second one elsewhere)
     take[0] = (const unsigned char*) pinned.data() + 2 * slot;
     take[1] = (const unsigned char*) pinned.data();
     unsigned done = 41, late = 0;
     const auto fetch = [&] {
-        launch(1, 2, 256, [&] { nemo::k_tok_fetch<4>(take.data(), (unsigned char*) vram.data(), slot, bytes, row.data(), &done, &late); });
+        launch(1, 2, 256, [&] { nemo::k_tok_fetch<4>(take.data(), to.data(), bytes, row.data(), &done, &late); });
     };
     fetch();
     CHECK(late == 0);
@@ -179,7 +185,7 @@ static void test_pick() {
     bool same = true;
     for (size_t i = 0; i < vram.size(); ++i) {
         const size_t j = i / (slot / 16), at = i % (slot / 16);
-        const unsigned want = j < 2 && at * 16 < bytes ? (unsigned) ((j == 0 ? 2 * slot / 16 : 0) + at) + 1 : 0;
+        const unsigned want = (j == 0 || j == 7) && at * 16 < bytes ? (unsigned) ((j == 0 ? 2 * slot / 16 : 0) + at) + 1 : 0;
         same &= vram[i].x == want && vram[i].w == want;
     }
     CHECK(same);
@@ -191,11 +197,74 @@ static void test_pick() {
     Floats wts((size_t) T * used), h_lat((size_t) T * m);
     std::vector<nemo::TokPub> pub(T);
     launch(1, 1, 256, [&] {
-        nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &none, nullptr, 100, from.data(), at.data(),
+        nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &none, nullptr, 100, from.data(), into.data(), nullptr, 0, at.data(),
                          nullptr, wts.data(), n, used, 1.5f, 1, 0,
                          row.data(), lat.data(), m, h_lat.data(), pub.data());
     });
     CHECK(std::all_of(pub[0].ids, pub[0].ids + used, [&](int e) { return e >= 0 && e < n; }));
+}
+
+// experts that may stay: before the row's others, each to a free slot of its layer's size among the row's own, which no
+// layer after it gets
+static void test_stay() {
+    const int T = 2, n = 256, used = 10, m = 256, share = 256, cls = 1;
+    Floats logits((size_t) T * n, -9.0f), bias(n, 0.0f), wts((size_t) T * used), lat((size_t) T * m), h_lat((size_t) T * m);
+    std::vector<int> tab(n, -1);
+    // row 0 picks 0 .. 9, row 1 20 .. 29: cached, nowhere, then pinned ones, every other one of which may stay
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < used; ++i) {
+            const int e = t * 20 + i;
+            logits[(size_t) t * n + e] = 5.0f - 0.25f * i;
+            tab[e] = i == 0 ? e : i == 1 ? -1 : -2 - e - (i % 2 ? nemo::TOK_STAYS : 0);
+        }
+    const auto row = rows_at(0, T, 9);
+    std::vector<const unsigned char*> slots, ram, from((size_t) T * nemo::TOK_OWN), into(from.size()), at((size_t) T * used), later(at.size());
+    for (size_t i = 0; i < 400; ++i) {
+        slots.push_back((const unsigned char*) (0x10000 + i * 256));
+        ram.push_back((const unsigned char*) (0x100000000 + i * 256));
+    }
+    const auto* room = (const unsigned char*) 0x800000;
+    // row 0 (the even ones) finds two slots of the size, row 1 more than it has experts for
+    std::vector<int2> stay(nemo::TOK_STAY, int2{-1, -1});
+    for (int i = 0; i < nemo::TOK_STAY; ++i)
+        if (i % 2 || i == 4 || i == 30) stay[i] = {300 + i, i % 8 == 1 ? 0 : cls};
+    const auto before = stay;
+    std::vector<nemo::TokPub> pub(T);
+    const auto pick = [&] {
+        launch(T, 1, 256, [&] {
+            nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, from.data(), into.data(),
+                             stay.data(), cls, at.data(), later.data(), wts.data(), n, used, 1.0f, 1, 1, row.data(), lat.data(), m, h_lat.data(), pub.data());
+        });
+    };
+    pick();
+    // the places: 3, 5, 7, 9 first, then 2 and 4, and no more than TOK_OWN
+    const int order[nemo::TOK_OWN] = {3, 5, 7, 9, 2, 4};
+    const int got[2][4] = {{304, 330, -1, -1}, {303, 305, 307, 311}};
+    for (int t = 0; t < T; ++t) {
+        unsigned bits = 0;
+        for (int k = 0; k < nemo::TOK_OWN; ++k) {
+            const int i = order[k], e = t * 20 + i, sl = k < 4 ? got[t][k] : -1;
+            const size_t p = (size_t) t * nemo::TOK_OWN + k;
+            bits |= 1u << i;
+            CHECK(pub[t].ids[i] == e);
+            CHECK(pub[t].stay[k] == (sl < 0 ? -1 : i << 24 | sl));
+            CHECK(from[p] == ram[e]);
+            CHECK(into[p] == (sl < 0 ? room + p * 100 : slots[sl]));
+            CHECK(later[(size_t) t * used + i] == into[p] && at[(size_t) t * used + i] == nullptr);
+        }
+        CHECK(pub[t].own == bits);
+        CHECK(at[(size_t) t * used] == slots[t * 20]);
+        CHECK(!at[(size_t) t * used + 6] && !later[(size_t) t * used + 6] && !later[(size_t) t * used + 1]);
+    }
+    bool left = true;
+    for (int i = 0; i < nemo::TOK_STAY; ++i) {
+        const bool taken = i == 4 || i == 30 || i == 3 || i == 5 || i == 7 || i == 11;
+        left &= stay[i].x == (taken ? -1 : before[i].x);
+    }
+    CHECK(left);
+    pick();   // (the next layer: none left for row 0, others for row 1)
+    CHECK(std::all_of(pub[0].stay, pub[0].stay + nemo::TOK_OWN, [](int s) { return s == -1; }) && pub[0].own == pub[1].own);
+    CHECK(pub[1].stay[0] == (3 << 24 | 313) && pub[1].stay[3] == (9 << 24 | 321));
 }
 
 static void test_router() {
@@ -501,6 +570,7 @@ static void test_attention() {
 int main() {
     test_begin();
     test_pick();
+    test_stay();
     test_router();
     test_sum_write();
     test_recurrence();
