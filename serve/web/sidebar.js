@@ -296,8 +296,8 @@ export function Sidebar({drawer, open}) {
     <button type="button" class=${`nav-item${S.view === "monitor" ? " is-current" : ""}`} aria-current=${S.view === "monitor" ? "page" : undefined}
       onClick=${() => showView("monitor")}><${Icon} name="activity"/><span>Monitor</span></button>
     <button type="button" class="nav-item" onClick=${() => openSettings(newer ? "about" : "general")}>
-      <${Icon} name="settings"/><span>Settings</span>${newer ? html`<i class="nav-item__dot" title="A new version is available"></i>` : null}
-      <${Kbd} k=${`${MOD} ,`}/></button>
+      <${Icon} name="settings"/><span>Settings</span><${Kbd} k=${`${MOD} ,`}/>
+      ${newer ? html`<i class="nav-item__dot" title="A new version is available"></i>` : null}</button>
     <${ChatList}/>
     <${StatusCard}/>
   </nav>`;
