@@ -91,15 +91,34 @@
 #include "pick_counts.hpp"
 #include "ram_watch.hpp"
 #include "slot_plan.hpp"
+#include "step_note.hpp"
 
 namespace k = strata::kernels;
 namespace g4cpu = strata::moe::cpu;
+
+// step_check.inc's: the graphs on a card nobody has run them on, and how far this start is with them
+static nemo::StepNote step_note;
+enum { STEP_NONE, STEP_LOAD, STEP_CHECK, STEP_RUN };
+static std::atomic<int> step_phase{STEP_NONE};
+// they went wrong: this card's next start goes without them, and before READY the server makes it now.  Out of memory may be
+// another program's doing: twice, then
+static void step_gone(const std::string& why, bool memory = false) {
+    const int phase = step_phase.exchange(STEP_NONE);
+    if (phase == STEP_NONE || (memory && phase == STEP_RUN)) return;
+    if (memory) step_note.begin();
+    else step_note.say("no");
+    std::fprintf(stderr, "nemochonk: %s: a token one launch at a time from the next start on, as before (NEMO_STEP=1: in graphs all the "
+                 "same)\n", why.c_str());
+    if (phase != STEP_RUN) std::printf("AGAIN NEMO_STEP=0 %s\n", why.c_str());
+    std::fflush(nullptr);
+}
 
 #define CK(x)                                                                                                \
     do {                                                                                                     \
         cudaError_t e_ = (x);                                                                                \
         if (e_ != cudaSuccess) {                                                                             \
             std::fprintf(stderr, "nemochonk: CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); \
+            step_gone("a CUDA error", e_ == cudaErrorMemoryAllocation);                                      \
             std::fflush(nullptr);                                                                            \
             std::_Exit(2);                                                                                   \
         }                                                                                                    \
@@ -107,6 +126,7 @@ namespace g4cpu = strata::moe::cpu;
 
 [[noreturn]] static void die(const std::string& m) {
     std::fprintf(stderr, "nemochonk: %s\n", m.c_str());
+    if (step_phase == STEP_CHECK) step_gone(m);
     std::printf("ERR %s\n", m.c_str());
     std::fflush(nullptr);
     std::_Exit(1);
@@ -4865,6 +4885,7 @@ struct Engine : RowBufs {
     bool row_is_word() const { return head_words.empty() || mtp_vocab >= n_vocab; }   // (of dlog)
 
 #include "guess_round.inc"
+#include "step_check.inc"
 
     // --check-guesses: the text's last n tokens a step at a time, and the three the head would guess before each.  How often
     // they are the text's own (each where the ones before it were), whatever their confidence, and the trunk's own choice
@@ -5722,6 +5743,7 @@ int main(int argc, char** argv) {
                 if (tv.items[i].s == "[IMG]") img_pad = (int) i;
         if (img_pad < 0) die("--vision: the vocabulary has no [IMG] token");
     }
+    e.step_check();
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
                 "lookup=0 arch=nemochonk arch_checked=1 cpu_threads=%d%s\n",
                 mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, e.pool ? e.pool->size() : 0,

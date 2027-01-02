@@ -333,8 +333,8 @@ MISTRAL5_GYRO = {
     "Gyro-S": (23206001120, "74f5f6fdc824ec2a5b07feb4f29644374f7de3b992f9c103a8313f45d1cfbed1"),
     "Gyro-M": (27433859552, "9e396ca74550438af8dccd9d83a289069b014f4eb7f125ef23521a2ebc7f9e8c"),
 }
-# ISTA-DASLab's GSQ-RCO quants, at one commit.  IQ2_XXS is the one measured in docs/models/mistral-5-nano.md; its
-# tokenizer is unsloth's, token for token.  The others hold the same types, by their headers: not run
+# ISTA-DASLab's GSQ-RCO quants, at one commit.  IQ2_XXS and IQ3_XXS are the ones measured in docs/models/mistral-5-nano.md;
+# IQ2_XXS's tokenizer is unsloth's, token for token.  The others hold the same types, by their headers: not run
 MISTRAL5_GSQ_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
 MISTRAL5_GSQ_REVISION = "e91443894077fb5c48c426c242fe05e277bf9137"
 MISTRAL5_GSQ = {
