@@ -19,8 +19,8 @@
 // what each layer finds.  An expert admitted to the cache is copied into its slot on another stream, and joins the table
 // at the first step after its copy is done.
 //
-//   NEMO_STEP=0/1        this path off or on (on with an RTX 30 or 50, the cards it was run on, where the file and the CPU can:
-//                        step_start)
+//   NEMO_STEP=0/1        this path off or on (on with an RTX 20, 30, 40 or 50, where the file and the CPU can: step_start; an RTX
+//                        20 and 40, where it was never run, check it first: step_check.inc)
 //   NEMO_SPLIT=0/1       with NEMO_LINK, the cached experts before the mixer and those it brings in after it (on), or all after
 //   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
 //   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them,
@@ -121,9 +121,26 @@
         // (an RTX 3070 on 15 CPUs of an EPYC 7302P, 2026-12-31: 86.4 tok/s, 45.3 a launch at a time, the same answers)
         const int cc = cuda_cc();
         const bool ran = cc / 10 == 12 || cc == 86;
-        if (!env_on("NEMO_STEP", ran)) return;
+        // (an RTX 20 or 40: never run there, so the first start checks them, step_check.inc)
+        const char* set = std::getenv("NEMO_STEP");
+        const bool first = set && *set ? std::strcmp(set, "try") == 0 : cc == 75 || cc == 89;
+        if (first && serving) {
+            int driver = 0;
+            CK(cudaDriverGetVersion(&driver));
+            const char* picks = std::getenv("NEMO_PICKS");
+            step_note.open(picks && *picks ? std::string(picks) + ".step" : "",
+                           STRATA_VERSION " " + std::to_string(cc) + " " + std::to_string(driver));
+            if (step_note.bad()) {
+                std::fprintf(stderr, "nemochonk: a token one launch at a time: in graphs it went wrong on this card (%s; NEMO_STEP=1: in "
+                             "graphs all the same)\n", step_note.path.c_str());
+                return;
+            }
+        }
+        if (!env_on("NEMO_STEP", ran || first)) return;
         const char* why = step_lacks(ffe);
         step_on = !why;
+        step_first = step_on && first && serving;
+        if (step_first) step_phase = STEP_LOAD;
         if (why) std::fprintf(stderr, "nemochonk: a token one launch at a time, not in graphs: %s\n", why);
     }
     // the buffers of this path, before the expert cache takes the rest of the VRAM
