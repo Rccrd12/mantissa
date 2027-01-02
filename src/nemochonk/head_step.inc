@@ -63,7 +63,7 @@
         float *h = hd.h + (size_t) (T - 1) * E, *last = x_b + (size_t) (T - 1) * E;   // (the last row's)
         const nemo::TokRow* row = hd.row + T - 1;
         nemo::trunk_spare(0);
-        nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(hd.d_in, hd.d_rows, tok.d_delta, hd.row, hd.tab, hd.share, m_e, T, 1, E);
+        nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(hd.d_in, hd.d_rows, tok.d_delta, hd.row, hd.tab, hd.share, nullptr, m_e, T, 1, E);
         k_rms_rows<<<T, TB, 0, s>>>(m_e, l.enorm, m_cat, E, eps, (size_t) 2 * E);
         k_rms_rows<<<T, TB, 0, s>>>(m_hin, l.hnorm, m_cat + E, E, eps, (size_t) 2 * E);
         lin({{&l.eh_proj, hd.h}}, m_cat, T);
@@ -71,7 +71,7 @@
             head_read(h, 1, l.pre_exp_norm, sc_b);
             tok_route(l.router, 1);
             lin({{&l.lat_down, lat_b}}, sc_b, 1);
-            nemo::k_tok_pick<<<1, 256, 0, s>>>(bq, hd.bias, hd.tab, nullptr, nullptr, hd.share, nullptr, 0, nullptr, hd.at, nullptr,
+            nemo::k_tok_pick<<<1, 256, 0, s>>>(bq, hd.bias, hd.tab, nullptr, nullptr, hd.share, nullptr, 0, nullptr, nullptr, nullptr, 0, hd.at, nullptr,
                                                hd.wts, n_expert, used, w_scale, (int) w_norm, (int) bias_on_logits, row, lat_b, latent,
                                                tok.d_lat, hd.d_pub);
         }

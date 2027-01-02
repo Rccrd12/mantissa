@@ -7,6 +7,11 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Mistral 5 Nano can keep on the card an expert it brought in for one token**, instead of sending it over PCIe a second time.
+`NEMO_STAY=1` turns it on. It is off: on an RTX 5070 Laptop it writes at the same speed, and no other card has been measured.
+
 ## 2.2.2 (2027-01-02)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and

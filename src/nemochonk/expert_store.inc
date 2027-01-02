@@ -50,6 +50,7 @@
         const unsigned char** d_at = nullptr;        // on the GPU: at, as it addresses it
         uint8_t* room = nullptr;                     // on the GPU: [GRAPH_T * TOK_OWN] slots, the experts of a layer brought in
         const unsigned char** from = nullptr;        // on the GPU: [GRAPH_T * TOK_OWN] where from, nullptr: none
+        const unsigned char** into = nullptr;        // and where to: its slot of `room`, or a free one of the cache (NEMO_STAY)
         cudaStream_t s = nullptr;                    // the branch (only as the graphs are captured)
         cudaEvent_t picked = nullptr, brought = nullptr;
         // an expert here is its layer's place among those with experts * n_expert + its number
@@ -144,7 +145,7 @@
             if (j->old != x) continue;
             while (j->state.load(std::memory_order_acquire) == 0) g4cpu::pause();
             while (cudaEventQuery(j->done) == cudaErrorNotReady) g4cpu::pause();
-            return adm_h + (size_t) j->buf * slot_bytes;
+            return j->buf < 0 ? store.at[j->entry] : adm_h + (size_t) j->buf * slot_bytes;
         }
         return nullptr;
     }
@@ -486,6 +487,7 @@
         const size_t np = (size_t) GRAPH_T * nemo::TOK_OWN;
         CK(cudaMalloc(&store.room, np * slot_bytes));
         CK(cudaMalloc(&store.from, np * sizeof(void*)));
+        CK(cudaMalloc(&store.into, np * sizeof(void*)));
         CK(cudaStreamCreateWithFlags(&store.s, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&store.picked, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&store.brought, cudaEventDisableTiming));
@@ -555,13 +557,15 @@
     }
     void store_fetch(int blocks, int deep, int T, size_t bytes, const unsigned* done, volatile unsigned* late, cudaStream_t on) {
         const auto kernel = deep == 2 ? nemo::k_tok_fetch<2> : deep == 4 ? nemo::k_tok_fetch<4> : nemo::k_tok_fetch<8>;
-        kernel<<<dim3(blocks, T), 1024, 0, on>>>(store.from, store.room, slot_bytes, bytes, tok.row, done, late);
+        kernel<<<dim3(blocks, T), 1024, 0, on>>>(store.from, store.into, bytes, tok.row, done, late);
     }
     // the fewest blocks k_tok_fetch reads the pinned RAM with as fast as with more; how fast, in GB/s
     double store_blocks(const uint8_t* ram, size_t n) {
         std::vector<const uint8_t*> from((size_t) GRAPH_T * nemo::TOK_OWN);
         for (int i = 0; i < nemo::TOK_OWN; ++i) from[i] = ram + std::min((size_t) i * slot_bytes, n - slot_bytes);
         CK(cudaMemcpy(store.from, from.data(), from.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        for (size_t i = 0; i < from.size(); ++i) from[i] = store.room + i * slot_bytes;
+        CK(cudaMemcpy(store.into, from.data(), from.size() * sizeof(void*), cudaMemcpyHostToDevice));
         const double gb = (double) nemo::TOK_OWN * slot_bytes / 1e9;
         const auto rate = [&](int blocks, int deep) {
             const double t0 = now_s();
@@ -1026,6 +1030,9 @@
                      100.0 * *std::min_element(share.begin(), share.end()),
                      100.0 * *std::max_element(share.begin(), share.end()), 100.0 * store.idle_n / std::max(1l, store.asked_n),
                      100.0 * store.late_n / std::max(1l, store.asked_n));
+        if (stays())
+            std::fprintf(stderr, "nemochonk: %.2f experts a step stayed in the VRAM as they came in, of %.2f that had a free slot (%zu now)\n",
+                         (double) stay.stayed / tok.steps, (double) stay.offered / tok.steps, stay.free.size());
         std::string by;
         for (int T = 1; T <= GRAPH_T; ++T) {
             char b[64];

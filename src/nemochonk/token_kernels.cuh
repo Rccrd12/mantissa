@@ -18,24 +18,28 @@ namespace nemo {
 
 constexpr int TOK_USED = 16;     // (the most experts a token picks)
 constexpr int TOK_LAYERS = 128;  // (the most layers with experts)
+constexpr int TOK_STAY = 32;     // (the most free slots a step is offered, NEMO_STAY in expert_stay.inc: a warp finds its layer's)
+constexpr int TOK_STAYS = 1 << 24;   // (the expert table: added to the number of a pinned expert that may have one of them)
 
 struct TokIn {                   // host -> GPU, one, rewritten before each step
     int pos;                     // the first row's position in the caches
     unsigned seq;                // the step's number: its flags' value
     int n_delta;                 // the changes of the expert table, each entry at most once
     int share[TOK_LAYERS];       // by layer with experts: the GPU's part of the absent ones, of 256 (k_tok_pick)
+    int2 stay[TOK_STAY];         // the cache's free slots and their sizes, -1: none
 };
 struct TokRow { int pos, n; unsigned seq; };   // on the GPU, one a row: its position, pos + 1
+constexpr int TOK_OWN = 6;       // (the most of a row's experts the GPU brings in from the pinned RAM, expert_store.inc)
 struct alignas(128) TokPub {     // GPU -> host, one a layer with experts and row
     int ids[TOK_USED];           // the picks, best first
     volatile unsigned flag;      // seq once ids and the latent are the host's to read
     unsigned own;                // the absent picks the GPU takes itself, a bit each
-    int pad[14];
+    int stay[TOK_OWN];           // the free slots it brings some of them to, each with the pick's place << 24, -1: none
+    int pad[8];
     int guess[TOK_USED];         // the next layer's picks as its router guesses them from this layer's input
     volatile unsigned gflag;
     int gpad[15];
 };
-constexpr int TOK_OWN = 6;       // (the most of a row's experts the GPU brings in from the pinned RAM, expert_store.inc)
 struct TokSnaps { float* p[3]; };   // (where the state after rows 0, 1, 2 goes, nullptr: nowhere)
 
 // v summed over a block of 256 threads in nemochonk_main.cu's block_sum order; every thread gets it.  red: 8 floats of the
@@ -52,9 +56,10 @@ __device__ __forceinline__ float tok_sum256(float v, float* red) {
 
 // ---- the token's start ----
 
-// the rows' positions, the input rows into every stream ([T][S][E]), the changes of the expert table (delta: entry, slot)
+// the rows' positions, the input rows into every stream ([T][S][E]), the changes of the expert table (delta: entry, slot),
+// the free slots (stay, or nullptr)
 __global__ void k_tok_begin(const TokIn* __restrict__ in, const float* __restrict__ rows, const int2* __restrict__ delta,
-                            TokRow* __restrict__ row, int* __restrict__ tab, int* __restrict__ share,
+                            TokRow* __restrict__ row, int* __restrict__ tab, int* __restrict__ share, int2* __restrict__ stay,
                             float* __restrict__ streams, int T, int S, int E) {
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (long) T * E) {
@@ -74,6 +79,7 @@ __global__ void k_tok_begin(const TokIn* __restrict__ in, const float* __restric
         row[tid].seq = in->seq;
     }
     for (int m = tid; m < TOK_LAYERS; m += blockDim.x) share[m] = in->share[m];
+    if (stay && tid < TOK_STAY) stay[tid] = in->stay[tid];
 }
 
 // ---- the experts: picked here, summed in the next graph ----
@@ -153,18 +159,23 @@ __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const flo
 // them (tab: the layer's slots, -1 none; at: nullptr for those; slots, ram: where each is); then the picks and the latent ([T][m], m a multiple of 4)
 // to the host, and its flag last.
 // room (or nullptr): room for TOK_OWN experts a row, slot_bytes each.  A tab of -2 - i is the i-th expert of the pinned RAM: the row's first
-// ones, as many as the layer's share says, go there (from: where k_tok_fetch reads them, nullptr past the last), the host is told.
+// ones, as many as the layer's share says, go there (from, into: where k_tok_fetch reads and writes them, from nullptr past the last),
+// the host is told.
+// stay (or nullptr): the step's free slots.  The experts the table has with TOK_STAYS come before the row's others, and go to a free
+// slot of their size (cls) while there is one the layers before left: the cache has them then, without a copy of their own.  Each
+// row looks at slots of its own, every T-th
 // later (or nullptr): those experts' places go there instead of into at
 __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logits, const float* __restrict__ bias,
                                                   const int* __restrict__ tab, const unsigned char* const* __restrict__ slots,
                                                   const unsigned char* const* __restrict__ ram, const int* __restrict__ share,
                                                   const unsigned char* room,
                                                   size_t slot_bytes, const unsigned char** __restrict__ from,
+                                                  const unsigned char** __restrict__ into, int2* __restrict__ stay, int cls,
                                                   const unsigned char** __restrict__ at, const unsigned char** __restrict__ later,
                                                   float* __restrict__ wts, int n, int used, float scale, int norm, int on_logits,
                                                   const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
                                                   float* __restrict__ h_lat, TokPub* __restrict__ pub) {
-    __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED];
+    __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED], s_stay[TOK_OWN], s_who[TOK_OWN];
     __shared__ float s_p[TOK_USED], s_b[8], s_sum;
     const int r = blockIdx.x, tid = threadIdx.x;
     tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
@@ -174,38 +185,52 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
         s_sum = fmaxf(sum, 6.103515625e-5f);
     }
     if (tid < used) s_at[tid] = tab[s_id[tid]];
+    if (tid < TOK_OWN) s_stay[tid] = -1;
     __syncthreads();
     pub += r;
-    int absent = 0, here = 0, before = 0;   // (before: those in the pinned RAM ahead of this thread's pick)
+    const auto stays = [stay](int a) { return stay && a < -1 && ((-2 - a) & TOK_STAYS) != 0; };
+    const int sl = tid < used ? s_at[tid] : 0;
+    int absent = 0, here = 0, warm = 0, before = 0;   // (warm: those that may stay; before: those in the pinned RAM ahead of this thread's pick)
     for (int i = 0; room && i < used; ++i) {
         absent += s_at[i] < 0;
         if (s_at[i] < -1) {
-            before += i < tid;
+            const bool w = stays(s_at[i]);
+            before += w == stays(sl) ? i < tid : w;
+            warm += w;
             ++here;
         }
     }
     const int take = min(min(here, TOK_OWN), (absent * *share + 128) >> 8);
+    const bool mine = sl < -1 && before < take;   // (none past the picks: sl is 0 there)
+    unsigned own = 0;
+    if (tid < 32) own = __ballot_sync(0xffffffffu, mine);
+    if (stay && tid < TOK_STAY) {
+        static_assert(TOK_STAY == 32);
+        const int2 c = stay[tid];
+        const bool fits = c.x >= 0 && c.y == cls && tid % gridDim.x == r;
+        const int k = __popc(__ballot_sync(0xffffffffu, fits) & ((1u << tid) - 1));
+        if (fits && k < min(warm, take)) {
+            s_stay[k] = c.x;
+            stay[tid].x = -1;
+        }
+    }
+    if (mine) s_who[before] = tid;
+    __syncthreads();
     if (tid < used) {
-        const int sl = s_at[tid];
-        const bool mine = sl < -1 && before < take;
         const size_t to = (size_t) r * TOK_OWN + before, i = (size_t) r * used + tid;
-        const unsigned char* own = mine ? room + to * slot_bytes : nullptr;
-        at[i] = sl >= 0 ? slots[sl] : later ? nullptr : own;
-        if (later) later[i] = own;
-        if (mine) from[to] = ram[-2 - sl];
+        const unsigned char* at_own = !mine ? nullptr : s_stay[before] >= 0 ? slots[s_stay[before]] : room + to * slot_bytes;
+        at[i] = sl >= 0 ? slots[sl] : later ? nullptr : at_own;
+        if (later) later[i] = at_own;
+        if (mine) {
+            from[to] = ram[(-2 - sl) & (TOK_STAYS - 1)];
+            into[to] = at_own;
+        }
         wts[(size_t) r * used + tid] = (norm ? s_p[tid] / s_sum : s_p[tid]) * scale;
         pub->ids[tid] = s_id[tid];
     }
     if (room && tid >= take && tid < TOK_OWN) from[(size_t) r * TOK_OWN + tid] = nullptr;
-    if (tid == 0) {
-        unsigned bits = 0;
-        for (int i = 0, k = 0; k < take; ++i)
-            if (s_at[i] < -1) {
-                bits |= 1u << i;
-                ++k;
-            }
-        pub->own = bits;
-    }
+    if (tid < TOK_OWN) pub->stay[tid] = s_stay[tid] < 0 ? -1 : s_who[tid] << 24 | s_stay[tid];
+    if (tid == 0) pub->own = own;
     const float4* l = (const float4*) (lat + (size_t) r * m);
     float4* hl = (float4*) (h_lat + (size_t) r * m);
     for (int i = tid; i < m / 4; i += 256) hl[i] = l[i];
@@ -214,19 +239,19 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
     if (tid == 0) pub->flag = row[r].seq;
 }
 
-// blocks (b, r) of 1024 threads: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM,
+// blocks (b, r) of 1024 threads: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM (into),
 // a warp 512 bytes in a row at a time, a thread's next N reads on their way together (few blocks: the other
 // multiprocessors are the mixer's meanwhile).
 // done (or nullptr): the mixer's flag, written by k_tok_done; if it is there first, late says so to the host
 template <int N>
-__global__ void __launch_bounds__(1024) k_tok_fetch(const unsigned char* const* __restrict__ from, unsigned char* __restrict__ room, size_t slot_bytes,
-                            size_t bytes, const TokRow* __restrict__ row, const unsigned* done, volatile unsigned* late) {
+__global__ void __launch_bounds__(1024) k_tok_fetch(const unsigned char* const* __restrict__ from,
+                            const unsigned char* const* __restrict__ into, size_t bytes, const TokRow* __restrict__ row, const unsigned* done, volatile unsigned* late) {
     const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, step = (size_t) gridDim.x * blockDim.x;
     for (int j = 0; j < TOK_OWN; ++j) {
         const size_t p = (size_t) blockIdx.y * TOK_OWN + j;
         const uint4* f = (const uint4*) from[p];
         if (!f) break;
-        uint4* to = (uint4*) (room + p * slot_bytes);
+        uint4* to = (uint4*) into[p];
         for (size_t i = i0; i * 16 < bytes; i += N * step) {
             uint4 v[N];
 #pragma unroll

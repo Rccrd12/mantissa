@@ -2746,7 +2746,7 @@ struct Engine : RowBufs {
         const int n_open = n_slots - lent, cls = L[li].cls;
         int victim = -1;
         for (int i = 0; i < n_open; ++i) {
-            if (slot_cls[i] != cls || shut(i)) continue;
+            if (slot_cls[i] != cls || shut(i) || stay_kept(i)) continue;
             if (!adm_busy.empty() && adm_busy[i]) continue;
             if (slot_key[i] < 0) return i;
             if (victim < 0 || slot_used[i] < slot_used[victim]) victim = i;
@@ -2771,7 +2771,7 @@ struct Engine : RowBufs {
     // still read the slot's old expert), and the slot joins the cache once that copy is done (adm_poll: s waits for
     // it).  A pageable cudaMemcpyAsync held the host ~0.5 ms an expert.  NEMO_ADMIT_ASYNC=0: copy_in's copies
     struct AdmJob {
-        int sl, li, e, buf;
+        int sl, li, e, buf;    // (li -1: nothing comes in.  The slot's expert goes to its entry, without a buffer, and the slot is free)
         const uint8_t* from;   // in the pinned RAM (it stays there until the job is over), nullptr: from the file
         int entry = -1, old = -1;   // the expert the slot had goes there, by way of buf (store_swap in expert_store.inc)
         cudaEvent_t ready, done;
@@ -2805,6 +2805,13 @@ struct Engine : RowBufs {
                     adm_cv.wait(lk, [&] { return !adm_q.empty(); });
                     j = adm_q.front();
                     adm_q.pop_front();
+                }
+                if (j->li < 0) {
+                    CK(cudaStreamWaitEvent(s2, j->ready, 0));
+                    CK(cudaMemcpyAsync(store.at[j->entry], slot_ptr(j->sl), store_bytes(j->old), cudaMemcpyDeviceToHost, s2));
+                    CK(cudaEventRecord(j->done, s2));
+                    j->state.store(1, std::memory_order_release);
+                    continue;
                 }
                 const Layer& l = L[j->li];
                 const uint8_t* h = j->from;
@@ -2850,17 +2857,20 @@ struct Engine : RowBufs {
             if (j->state.load(std::memory_order_acquire) != 1) continue;
             if (landed && cudaEventQuery(j->done) != cudaSuccess) continue;
             if (!landed) CK(cudaStreamWaitEvent(s, j->done, 0));
-            const int key = j->li << 16 | j->e;
-            slot_key[j->sl] = key;
-            slot_used[j->sl] = ++tick;
-            slot_of[key] = j->sl;
+            if (j->li >= 0) {
+                const int key = j->li << 16 | j->e;
+                slot_key[j->sl] = key;
+                slot_used[j->sl] = ++tick;
+                slot_of[key] = j->sl;
+            }
             adm_busy[j->sl] = 0;
             j->state.store(2);
         }
         for (size_t k = 0; k < adm_jobs.size();) {
             AdmJob* j = adm_jobs[k].get();
             if (j->state.load() == 2 && cudaEventQuery(j->done) == cudaSuccess) {
-                if (j->old >= 0) store_swapped(j->entry, j->old, j->buf);
+                if (j->li < 0) store_landed(j->old, j->entry);
+                else if (j->old >= 0) store_swapped(j->entry, j->old, j->buf);
                 else if (j->buf >= 0) adm_buf_busy[j->buf] = 0;
                 adm_ev_free.push_back(j->ready);
                 adm_ev_free.push_back(j->done);
@@ -2894,6 +2904,11 @@ struct Engine : RowBufs {
         j->sl = sl; j->li = li; j->e = e; j->buf = buf;
         j->from = store_has(L[li], e);
         j->old = store_swap(li, e, was, j->entry);
+        adm_ask(std::move(j));
+        if (prof) t_copy += now_s() - t;
+    }
+    // the job to the thread, after the work queued on s so far
+    void adm_ask(std::unique_ptr<AdmJob> j) {
         j->ready = adm_event();
         j->done = adm_event();
         CK(cudaEventRecord(j->ready, s));
@@ -2904,7 +2919,6 @@ struct Engine : RowBufs {
             adm_q.push_back(jp);
         }
         adm_cv.notify_one();
-        if (prof) t_copy += now_s() - t;
     }
 
     void copy_in(int sl, int li, int e, const uint8_t* dsrc = nullptr) {   // (dsrc: from the GPU, a ring slot)
@@ -4219,6 +4233,7 @@ struct Engine : RowBufs {
     }
 
 #include "expert_store.inc"
+#include "expert_stay.inc"
 #include "token_step.inc"
 #include "head_step.inc"
 
@@ -4297,6 +4312,7 @@ struct Engine : RowBufs {
     void freq_fade(int sh) {
         if (sh <= 0) return;
         for (uint32_t& f : freq) f >>= sh;
+        stay_fade(sh);
     }
     // a prompt of n tokens is read, by prefill or by --serve's own loop
     void prompt_done(int n) {
