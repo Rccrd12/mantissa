@@ -2489,6 +2489,43 @@ class BriefCpuVision(unittest.TestCase):
             self.assertEqual((d / "starts").read_text().count("x"), starts)
 
 
+class EngineStartsAgain(unittest.TestCase):
+    """AGAIN NAME=VALUE why, before READY: the engine tried a faster way this card can't take, and starts again without."""
+
+    def start(self, script):
+        import contextlib
+        import io
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        exe, self.starts = Path(tmp.name) / "fake-engine", Path(tmp.name) / "starts"
+        exe.write_text('#!/bin/sh\necho "x$NEMO_STEP" >> "%s"\n%s\n' % (self.starts, script))
+        exe.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != "NEMO_STEP"}
+        with unittest.mock.patch.object(S, "wait_gpu_release"), contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                return S.StrataEngine(str(exe), [], env=env)
+            finally:
+                self.said = out.getvalue()
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for the engine")
+    def test_once_without_it(self):
+        e = self.start('[ "$NEMO_STEP" = 0 ] || { echo "AGAIN NEMO_STEP=0 a CUDA error"; exit 3; }\n'
+                       'echo READY 4096 stop\nread l')
+        self.addCleanup(e.proc.stdout.close)
+        self.addCleanup(e.proc.wait)
+        self.addCleanup(e.proc.stdin.close)
+        self.assertEqual(e.max_context, 4096)
+        self.assertEqual(self.starts.read_text().split(), ["x", "x0"])
+        self.assertEqual(e.spawn[4]["NEMO_STEP"], "0")           # (a later restart too)
+        self.assertIn("a CUDA error: starting the engine again with NEMO_STEP=0", self.said)
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for the engine")
+    def test_not_for_ever(self):
+        with self.assertRaises(RuntimeError):
+            self.start('echo "AGAIN NEMO_STEP=0 a CUDA error"; exit 3')
+        self.assertEqual(self.starts.read_text().split(), ["x", "x0"])
+
+
 class OnDemandVisionFallback(unittest.TestCase):
     """The on-demand encoder: when the model cannot lend the GPU's memory this time (another program took some), the
     request's pictures are read on the CPU - not a failed request - and the engine is asked for its memory back."""

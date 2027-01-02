@@ -1101,7 +1101,10 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        again = None
         for line in self.proc.stdout:
+            if line.startswith("AGAIN "):               # (AGAIN NAME=VALUE why: a faster way this card can't take)
+                again = line.split(None, 2)[1:]
             if line.startswith("NOTE "):
                 print("[mantissa] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
@@ -1124,6 +1127,14 @@ class StrataEngine:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
             self.ended = True
+            name, _, value = again[0].partition("=") if again else ("", "", "")
+            have = env if env is not None else os.environ
+            if name and have.get(name) != value:        # once: started again without it, and from now on
+                print(f"[mantissa] {again[-1].strip()}: starting the engine again with {again[0]}", flush=True)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=20)
+                wait_gpu_release(self.proc.pid)
+                return self.__init__(exe, args, cwd, log, {**have, name: value})
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones

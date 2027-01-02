@@ -14,6 +14,10 @@ repository's git history and on Project Maya's releases page.
 `GSQ-RCO-IQ2_XXS` from about 79 to 85 with it off. The engine reads the experts from the SSD itself instead of leaving it to
 Windows, and keeps in RAM the ones used lately. Measured on that PC only.
 
+**Mistral 5 Nano's faster path is on with an RTX 20 or 40 too.** It about doubled the speed on an RTX 3070 and on an RTX 5070
+Laptop. It hasn't been measured on an RTX 20 or 40: the first start checks it there, and where it goes wrong Mantissa goes back
+to the path of before by itself. `NEMO_STEP=0` in the config's `env` turns it off.
+
 **GLM-4.7-Flash writes about 12% faster and Gemma 4 without Drafting about 6%**, on an RTX 5070 Laptop 8 GB: 69 to 77 tok/s
 and 72 to 76 on code. Part of it is for an RTX 50 only. Not tried on another card.
 
