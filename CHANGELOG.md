@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.2.2 (2027-01-01)
+## 2.2.2 (2027-01-02)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
 32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s with Drafting off and from 35 to 50 with it, and
@@ -186,8 +186,8 @@ slower, much slower from a hard disk or a SATA SSD, or that it may not start, wi
 - **Qwen4 35B A3B shares the missing experts with the PCIe link**, as on an RTX 50: 109 to 115 tok/s with a server's
   processor, 90 to 119 with five of its threads, as on a CPU of six cores. With DFlash 2 the CPU still computes them alone.
 
-On an RTX 20 or 40 both stay off until they are measured there: `NEMO_STEP=1` and `MANTISSA_LINK=1` try them, and
-`.github/gpu-older-cards.sh` measures them on a rented card.
+On an RTX 20 or 40 Qwen4's stays off until it is measured there: `MANTISSA_LINK=1` tries it, and
+`.github/gpu-older-cards.sh` measures it on a rented card.
 
 **Gemma 4 and GLM-4.7-Flash read a prompt sooner.** On an RTX 5070 Laptop 8 GB, GLM-4.7-Flash's first word after 1,600
 tokens comes in 0.68 s instead of 0.82, and Gemma 4's after 400 in 0.29 s instead of 0.34. GLM's first long prompt no longer
