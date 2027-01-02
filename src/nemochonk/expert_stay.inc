@@ -16,10 +16,11 @@
 // whose host picks the slot as each layer runs.
 //
 // On 10,000 tokens' picks recorded from the model and replayed without a GPU (1,900 slots, half of the absent experts the GPU's)
-// 9 to 10% fewer experts cross the link and 1.4 to 3.8 more of a token's 280 are found in the VRAM.  What that is in tok/s no
-// card has said yet.
+// 9 to 10% fewer experts cross the link and 1.4 to 3.8 more of a token's 280 are found in the VRAM.  On an RTX
+// 5070 Laptop that is no faster: 80.7 tok/s against 80.6 with Gyro-S, 57.7 against 57.7 with IQ3_XXS (2027-01-02).  No other
+// card has been measured.
 //
-//   NEMO_STAY=0/1    off or on, with NEMO_LINK (off: not measured yet)
+//   NEMO_STAY=0/1    off or on, with NEMO_LINK (off: no faster where it was measured)
 //   NEMO_STAY_SLOTS  how many slots are kept free (24, 32 at most)
 
     struct {

@@ -16,7 +16,7 @@ Qwen3.5-4B at 191 instead of 94. The tuning for your PC turns it off where the m
 has the switch.
 
 **Mistral 5 Nano can keep on the card an expert it brought in for one token**, instead of sending it over PCIe a second time.
-`NEMO_STAY=1` turns it on. It is off because its speed hasn't been measured on any card yet.
+`NEMO_STAY=1` turns it on. It is off: on an RTX 5070 Laptop it writes at the same speed, and no other card has been measured.
 
 ## 2.2.2 (2027-01-01)
 
