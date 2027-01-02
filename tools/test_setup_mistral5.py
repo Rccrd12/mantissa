@@ -73,11 +73,11 @@ class Choice(unittest.TestCase):
         """ISTA-DASLab's file: its own repository at one commit, its bytes and sha256, its maker named on the page and in
         a config's label; the default is another."""
         self.assertEqual(tuple(mantissa.MISTRAL5_GSQ), Q.MISTRAL5_GSQ)
-        for q in Q.MISTRAL5_GSQ:                         # (the other four: the same types, not run)
+        for q in Q.MISTRAL5_GSQ:                         # (three of them: the same types, not run)
             f = mantissa.mistral5_form(q)
             self.assertEqual(list(f["files"]), [f"NemoChonk-Nano-95B-A7B-Preview-{q}.gguf"])
             self.assertAlmostEqual(sum(f["files"].values()) / 1e9, mantissa.MISTRAL5_QUANTS[q][1], 2)
-            self.assertEqual(("mistral5", q) in Q.NOT_TESTED, q != "GSQ-RCO-IQ2_XXS")
+            self.assertEqual(("mistral5", q) in Q.NOT_TESTED, q not in ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ3_XXS"))
         q, ident = "GSQ-RCO-IQ2_XXS", "mistral-5-nano-gsq-rco-iq2_xxs"
         a = args(model=ident)
         self.assertIsNone(mantissa.model_option(a))

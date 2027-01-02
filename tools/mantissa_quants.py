@@ -209,7 +209,7 @@ QWEN_VISION_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_vision.json"}
 # The files of the setup's lists nobody ran with Mantissa yet: the Models page says "Not tested" on them, as on every file
 # of tools/quant_list.json, whose headers alone were read
 NOT_TESTED = {("mistral5", q) for q in ("UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q8_K_XL", "Gyro-M",
-                                        *MISTRAL5_GSQ[1:])} | {("qwen", key) for key in QWEN4_NOT_RUN}
+                                        "GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S")} | {("qwen", key) for key in QWEN4_NOT_RUN}
 GYRO_LEVEL = {"s": "Q1", "m": "Q2", "l": "Q3"}      # (AgentionAI's sizes, as their own names say them: TQ1_0, TQ2_0, TQ3_0)
 
 
