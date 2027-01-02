@@ -213,6 +213,9 @@ instructions › Work note turns it off.
 **`tool_choice` with a named tool opens the call in Mistral 5 Nano's own form**, where it was opened in Qwen's. An incognito
 chat's summary stays out of the transcripts, like the chat.
 
+**The dot of a new version sits at the right edge of Settings**, in the sidebar, where the hidden shortcut kept it off the
+edge. In Settings › Chat defaults the values line up with the right edge too.
+
 ## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's

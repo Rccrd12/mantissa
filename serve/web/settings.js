@@ -360,8 +360,8 @@ function Thinking({set, reset}) {
   return html`<div class="set-think">
     <div class="set-think__head"><span class="set-row__text"><span class="set-row__label">${ch ? html`<${Dot}/>` : null}Thinking</span>
       <span class="set-row__sub">${ch && own ? `The model's default: ${own.name}. ` : ""}The level new chats start at. Change it per chat in the message box.</span></span>
-      <span class="set-think__now"><${Gauge} level=${cur.id}/><b>${cur.name}</b><span>${cur.desc}</span>
-        <${Undo} on=${ch} label="Thinking" onClick=${() => reset(["thinking"])}/></span></div>
+      <span class="set-think__now"><${Undo} on=${ch} label="Thinking" onClick=${() => reset(["thinking"])}/>
+        <${Gauge} level=${cur.id}/><b>${cur.name}</b><span>${cur.desc}</span></span></div>
     <${Choices} cls="set-meter" label="Thinking" value=${P.thinking} options=${LEVELS.map((l) => ({id: l.id, label: l.name, title: titles[l.id]}))}
       onChange=${choose}
       item=${(o, j) => html`<i class=${`set-meter__bar${j <= i ? " is-lit" : ""}`} style=${`--i:${j}`}></i><span>${o.label}</span>`}/></div>`;
@@ -373,12 +373,12 @@ function Slider({r, set, reset}) {
   return html`<div class=${`set-slider${ch ? " is-changed" : ""}`}>
     <label for=${id} class="set-slider__text"><span class="set-row__label">${ch ? html`<${Dot}/>` : null}${r.label}</span>
       <span class="set-row__sub">${ch ? `the model's default: ${r.fmt(DEFAULTS[r.k])}` : r.hint}</span></label>
+    <${Undo} on=${ch} label=${r.label} onClick=${() => reset([r.k])}/>
     <span class="set-slider__track" style=${`--d:${at(DEFAULTS[r.k])}`}>
       <input id=${id} type="range" class="range set-range" min=${r.min} max=${r.max} step=${r.step} value=${P[r.k]} disabled=${r.off}
         style=${`--p:${at(P[r.k])}`} onInput=${(e) => set({[r.k]: +e.target.value})}/>
       <i class="set-slider__def" title="The model's default"></i></span>
-    <output for=${id} class="set-slider__val num">${r.fmt(P[r.k])}</output>
-    <${Undo} on=${ch} label=${r.label} onClick=${() => reset([r.k])}/></div>`;
+    <output for=${id} class="set-slider__val num">${r.fmt(P[r.k])}</output></div>`;
 }
 function ChatDefaults({flash}) {
   const greedy = +P.temperature === 0, preset = presetOf(P);
