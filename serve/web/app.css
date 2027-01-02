@@ -26,7 +26,8 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .side__brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
 .side__head .icon-btn { color: var(--st-ink-muted); }
 /* a nav row: Models, Monitor, Settings (and New chat, Search, styled in mantissa.css).  The current one: a fill and a
-   coral icon.  Its right column (keycaps, shown on hover or focus) ends 8px in, as the chats' pins and counts do */
+   coral icon.  Its right column (keycaps, shown on hover or focus) ends 8px in, as the chats' pins and counts do; Settings'
+   dot comes after them, so the keycaps' room, kept while they don't show, never holds it off the edge */
 .nav-item { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; height: 34px; padding: 0 8px 0 10px; flex: none; border: 0;
             border-radius: var(--mt-r-ctl, 8px); background: transparent; color: var(--st-ink-soft); font-size: 13.5px; font-weight: 500; text-align: left;
             transition: background 120ms var(--st-ease), color 120ms var(--st-ease), border-color 120ms var(--st-ease); }
